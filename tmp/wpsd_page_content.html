@@ -1,0 +1,519 @@
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN"
+	  "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">
+<html lang="en">
+    <head>
+	<meta name="language" content="English" />
+	<meta http-equiv="Content-Type" content="text/html; charset=utf-8" />
+	<meta http-equiv="X-UA-Compatible" content="IE=10; IE=9; IE=8; IE=7; IE=EDGE" />
+	<meta http-equiv="cache-control" content="max-age=0" />
+	<meta http-equiv="cache-control" content="no-cache, no-store, must-revalidate" />
+	<meta http-equiv="expires" content="0" />
+	<meta http-equiv="pragma" content="no-cache" />
+	<link rel="shortcut icon" href="/images/favicon.ico?version=f3fff93933" type="image/x-icon" />
+	<title>BH2VLF - 仪表盘</title>
+	<link rel="stylesheet" type="text/css" href="/css/font-awesome-4.7.0/css/font-awesome.min.css?version=f3fff93933" />
+	<link rel="stylesheet" type="text/css" media="screen and (min-width: 830px)" href="/css/wpsd-css.php?version=f3fff93933" />
+    <link rel="stylesheet" type="text/css" href="/css/fonts.css?version=f3fff93933" />
+    <link rel="stylesheet" type="text/css" media="screen and (max-width: 829px)" href="/css/wpsd-css-mini.php?version=f3fff93933" />
+	<script type="text/javascript" src="/js/jquery.min.js?version=f3fff93933"></script>
+	<script type="text/javascript" src="/js/functions.js?version=f3fff93933"></script>
+	<script type="text/javascript">
+	 $.ajaxSetup({ cache: false });
+   window.time_format = '12';
+	</script>
+        <link href="/js/select2/css/select2.min.css?version=f3fff93933" rel="stylesheet" />
+        <script src="/js/select2/js/select2.full.min.js?version=f3fff93933"></script>
+        <script src="/js/select2/js/select2-searchInputPlaceholder.js?version=f3fff93933"></script>
+        <script type="text/javascript">
+          $(document).ready(function() {
+            $('.ysfLinkHost').select2({searchInputPlaceholder: 'Search...'});
+            $('.p25LinkHost').select2({searchInputPlaceholder: 'Search...'});
+            $('.nxdnLinkHost').select2({searchInputPlaceholder: 'Search...'});
+            $(".RefName").select2({
+              tags: true,
+              width: '125px',
+              dropdownAutoWidth : false,
+              createTag: function (params) {
+                return {
+                  id: params.term,
+                  text: params.term,
+                  newOption: true
+                }
+              },
+              templateResult: function (data) {
+                var $result = $("<span></span>");
+
+                $result.text(data.text);
+
+                if (data.newOption) {
+                  $result.append(" <em>(Search existing, or enter and save custom reflector value.)</em>");
+                }
+
+                return $result;
+              }
+            });
+            $('.dmrMasterHost3').select2();
+            $('.dmrMasterHost3Startup').select2({searchInputPlaceholder: 'Search...', width: '125px'});
+            $('.ModSel').select2();
+          });
+          $(document).ready(function() {
+            $('.menuhwinfo').click(function() {
+              $(".hw_toggle").slideToggle(function() {
+                localStorage.setItem('hwinfo_visible', $(this).is(":visible"));
+              })
+            });
+            $('.hw_toggle').toggle(localStorage.getItem('hwinfo_visible') === 'true');
+          });
+    function clear_activity() {
+      if ( 'true' === localStorage.getItem('filter_activity') || jQuery( '.filter-activity-max-wrap' ).length > 0 ) {
+        max = localStorage.getItem( 'filter_activity_max') || 1;
+        jQuery('.filter-activity-max').attr('value',max);
+        jQuery('.activity-duration').each( function(i,el) {
+          duration = parseFloat( jQuery(this).text() );
+          if ( duration < max ) {
+            jQuery(this).closest('tr').hide();
+          } else {
+            jQuery(this).closest('tr').addClass('good-activity');
+          }
+        });
+        
+
+        jQuery('.good-activity').each( function( i,el ) {
+          if (i % 2 === 0) {
+          /* we are even */
+          jQuery(el).addClass('even');
+        } else {
+          jQuery(el).addClass('odd');
+        }
+        });
+      }
+    };
+    function setFilterActivity(obj) {
+      localStorage.setItem('filter_activity', obj.checked);
+      $.ajax({
+        type: "POST",
+        url: '/mmdvmhost/filteractivity_ajax.php',
+        data:{
+          action: obj.checked
+        },
+      });
+    }
+    function setFilterActivityMax(obj) {
+      max = obj.value || 1;
+      localStorage.setItem('filter_activity_max', obj.value);
+	  reloadDynDataId = setInterval(reloadDynData, reloadDynDataInterval);
+    }
+
+    function reloadUpdateCheck(){
+      $("#CheckUpdate").load("/includes/checkupdates.php",function(){
+        setTimeout(reloadUpdateCheck,10000) });
+    }
+    setTimeout(reloadUpdateCheck,10000);
+
+    function reloadMessageCheck(){
+      $("#CheckMessage").load("/includes/messages.php",function(){
+        setTimeout(reloadMessageCheck,300000) });
+    }
+    setTimeout(reloadMessageCheck,300000);
+
+    function reloadDateTime(){
+      $( '#DateTime' ).html( _getDatetime( window.time_format ) );
+      setTimeout(reloadDateTime,1000);
+    }
+    reloadDateTime();
+    </script>
+<script>
+  function executeBackgroundTasks() {
+    $.ajax({
+      url: '/includes/execute-background-tasks.php',
+      success: function(data) {
+        console.log('Background tasks executed successfully.');
+      },
+      error: function() {
+        console.log('Error executing background tasks.');
+      }
+    });
+  }
+
+  $(document).ready(function() {
+    setInterval(function() {
+      executeBackgroundTasks();
+    }, 300000); // 5 mins
+  });
+</script>
+  <script>
+    document.addEventListener('keydown', function(event) {
+      if ( event.key === 'S' || event.keyCode === 83 ) {
+        window.location.href = '/mmdvmhost/export-lh.php';
+      }
+    });
+  </script>
+    </head>
+   <body>
+	<div class="container">
+	    <div class="header">
+               <div class="SmallHeader shLeft noMob"><a style="border-bottom: 1px dotted;" class="tooltip" href="#">主机名:  <span><strong>System IP Address<br /></strong>192.168.119.40 </span>  mmdvmbox</a></div>
+			   <div class="SmallHeader shLeft noMob"> | Current Profile:  BH2VLF</div>		<div class="SmallHeader shRight noMob">
+		<div id="CheckUpdate">
+		<span title='WPSD Dashboard Version # f3fff93933'>WPSD Dashboard Ver.# f3fff93933</span>		</div><br />
+		</div>
+
+		<h1>WPSD 仪表盘 - <code style='font-weight:550;'>BH2VLF</code></h1>
+		<div id="CheckMessage">
+				</div>
+
+ 		<div class="navbar">
+		  <div class="headerClock">
+		    <span id="DateTime"></span>
+		  </div>
+		  <a class="menuadmin" href="/admin/">管理</a>
+<a class="menuhwinfo noMob" href="#">SysInfo</a><a class="menusimple noMob" href="/simple/">Simple View</a><a class="menulive" href="/live/">Live Caller</a> <a class="menuappearance noMob" href="/admin/appearance.php">Appearance</a>
+<a class="menuprofile noMob" href="/admin/profile_manager.php">Profiles</a>
+	    	</div>
+		</div>
+
+	    	    <div class="contentwide">
+<script type="text/javascript">
+function reloadHwInfo(){
+  $("#hwInfo").load("/includes/hw_info.php",function(){ setTimeout(reloadHwInfo, 30000) });
+}
+setTimeout(reloadHwInfo, 30000);
+</script>
+<script type="text/javascript">
+function reloadRadioInfo(){
+  $("#radioInfo").load("/mmdvmhost/radioinfo.php",function(){ setTimeout(reloadRadioInfo, 1000) });
+}
+setTimeout(reloadRadioInfo, 1000);
+</script>
+<div id='hw_info' class='hw_toggle'>
+<div id="hwInfo">
+<div class="divTable" id="hwInfoTable">
+  <div class="divTableBody">
+    <div class="divTableRow">
+      <div class="divTableHeadCell"><a class="tooltip" href="#">CPU负载<span><strong>CPU负载</strong></a></span></div>
+      <div class="divTableHeadCell"><a class="tooltip" href="#">CPU温度<span><strong>CPU Temp</strong></a><span></div>
+      <div class="divTableHeadCell"><a class="tooltip" href="#">Memory Usage<span><strong>Memory Usage</strong></a></span></div>
+      <div class="divTableHeadCell"><a class="tooltip" href="#">Disk Usage<span><strong>Disk Usage</strong></a></span></div>
+      <div class="divTableHeadCell"><a class="tooltip" href="#">Network Traffic<span><strong>Total Network Traffic Today</strong></a></span></div>
+    </div>
+    <div class="divTableRow">
+          <div class="divTableCell cell_content middle"><a class="tooltip" href="#" style="border-bottom:1px solid; color:#000000;">30%<span><strong>Hardware:</strong> RaspberryPi<br /><strong>Platform:</strong> Raspberry Pi 3 Model B Plus Rev. 1.3 aarch64 1GB - Sony UK - Rev.# a020d3<br /><strong>OS:</strong> Raspbian GNU/Linux 12 "bookworm" (release ver. 12.11)<br /><strong>Linux Kernel:</strong> 6.12.25+rpt-rpi-v8<br /><strong>Uptime:</strong>  50 minutes</a></span></div>
+      <div class="divTableCell cell_content" style="background: inherit">102&deg;F / 39&deg;C</div>
+          <div class="divTableCell cell_content middle"><a class="tooltip" href="#" style="border-bottom:1px dotted;color: #000000;">218.93 MB of 956.63 MB<span><strong>Used:</strong> 22.89%<br><strong>Free:</strong> 737.7 MB</span></a></div>
+      <div class="divTableCell cell_content middle;"><a class="tooltip" href="#" style="border-bottom:1px dotted;color: #000000;">2.11 GB of 56.8 GB<span><strong>Used:</strong> 3.71%<br><strong>Free:</strong> 54.69 GB</span></a></div>
+      <div class="divTableCell cell_content middle;"><a class="tooltip" href="#" style="border-bottom:1px dotted;color: #000000;">23.52 MiB &darr; / 19.83 MiB &uarr;<span><strong>Total Network Traffic</strong><br />43.35 MiB combined<br /> 110.78 kbit/s avg. rate<br />(Interface: wlan0)</a></span></div>
+    </div>
+  </div>
+</div>
+</div>
+</div>
+<div id="radioInfo">
+<div class="divTable">
+  <div class="divTableBody">
+    <div class="divTableRow center">
+      <div class="divTableHeadCell noMob" style="width:250px;">Radio Status</div>
+                  <div class="divTableHeadCell noMob">TX Freq.</div>
+      <div class="divTableHeadCell noMob">RX Freq.</div>
+      
+                  <div class="divTableHeadCell noMob">Radio Mode</div>
+
+      <div class="divTableHeadCell noMob">Modem Port</div>
+
+      <div class="divTableHeadCell noMob">Modem Speed</div>
+      
+       
+      <div class="divTableHeadCell noMob">TCXO Freq.</div>
+      
+            <div class="divTableHeadCell noMob">Modem Type</div>
+      
+    </div>
+    <div class="divTableRow center">
+        <div class="divTableCell middle cell_content" style="background:#d11141; color:#ffffff; font-weight:bold;padding:2px;">TX: DMR</div>
+                  <div class="divTableCell cell_content middle noMob" style="background: #f7f7f7;">449.900 MHz</div>
+      <div class="divTableCell cell_content middle noMob" style="background: #f7f7f7;">441.900 MHz</div>
+                  <div class="divTableCell cell_content middle noMob" style="background: #f7f7f7;">Duplex</div>
+                  <div class="divTableCell cell_content middle noMob" style="background: #f7f7f7;">/dev/ttyAMA0</div>
+      <div class="divTableCell cell_content middle noMob" style="background: #f7f7f7;">115,200 bps</div>
+            <div class="divTableCell cell_content middle noMob" style="background: #f7f7f7;">14.7456 MHz</div>
+            <div class="divTableCell cell_content middle noMob" style="background: #f7f7f7;">Nano_hotSPOT-v.1.6.1</div>
+    </div>
+  </div>
+</div>
+</div>
+<br class="noMob" />
+</div>
+<div class="nav">
+<script type="text/javascript">
+function reloadRepeaterInfo(){
+  $("#repeaterInfo").load("/mmdvmhost/repeaterinfo.php",function(){ setTimeout(reloadRepeaterInfo,5000) });
+}
+setTimeout(reloadRepeaterInfo,5000);
+</script>
+<div id="repeaterInfo">
+<div class="mode_flex" id="rptInfoTable">
+  <div class="mode_flex row">
+    <div class="mode_flex column">
+      <div class="divTableHead">模式状态</div>
+    </div>
+  </div>
+
+  <div class="mode_flex row">
+    <div class="mode_flex column">
+      <div class="divTableCell">
+        <div class="disabled-mode-cell" title="Disabled">D-Star</div>
+      </div>
+    </div>
+    <div class="mode_flex column">
+      <div class="divTableCell">
+        <div class="active-mode-cell" title="Active">DMR</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="mode_flex row">
+    <div class="mode_flex column">
+      <div class="divTableCell">
+        <div class="disabled-mode-cell" title="Disabled">YSF</div>
+      </div>
+    </div>
+    <div class="mode_flex column">
+      <div class="divTableCell">
+        <div class="disabled-mode-cell" title="Disabled">P25</div>
+     </div>
+    </div>
+  </div>
+
+  <div class="mode_flex row">
+    <div class="mode_flex column">
+      <div class="divTableCell">
+        <div class="disabled-mode-cell" title="Disabled">NXDN</div>
+      </div>
+    </div>
+    <div class="mode_flex column">
+      <div class="divTableCell">
+        <div class="disabled-mode-cell" title="Disabled">POCSAG</div>
+      </div>
+    </div>
+  </div>
+  <div class="mode_flex row">
+    <div class="mode_flex column">
+      <div class="divTableCell">
+        <div class="disabled-mode-cell" title="Disabled">DMR X-Mode</div>
+      </div>
+    </div>
+    <div class="mode_flex column">
+      <div class="divTableCell">
+            <div class="disabled-mode-cell" title="Disabled">YSF X-Mode</div>
+      </div>
+    </div>
+  </div>
+
+</div>
+
+<br />
+
+<div class="mode_flex">
+  <div class="mode_flex row">
+    <div class="mode_flex column">
+      <div class="divTableHead">网络状态</div>
+    </div>
+  </div>
+
+  <div class="mode_flex row">
+    <div class="mode_flex column">
+      <div class="divTableCell">
+        <div class="disabled-mode-cell" title="Disabled">D-Star Net</div>
+      </div>
+    </div>
+    <div class="mode_flex column">
+      <div class="divTableCell">
+        <div class="active-mode-cell" title="Active">DMR Net</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="mode_flex row">
+    <div class="mode_flex column">
+      <div class="divTableCell">
+        <div class="disabled-mode-cell" title="Disabled">YSF Net</div>
+      </div>
+    </div>
+
+    <div class="mode_flex column">
+      <div class="divTableCell">
+        <div class="disabled-mode-cell" title="Disabled">P25 Net</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="mode_flex row">
+    <div class="mode_flex column">
+      <div class="divTableCell">
+        <div class="disabled-mode-cell" title="Disabled">NXDN Net</div>
+      </div>
+    </div>
+    <div class="mode_flex column">
+      <div class="divTableCell">
+        <div class="disabled-mode-cell" title="Disabled">POCSAG Net</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="mode_flex row">
+    <div class="mode_flex column">
+      <div class="divTableCell">
+        <div class="disabled-mode-cell" title="Disabled">DMR2NXDN</div>
+      </div>
+    </div>
+    <div class="mode_flex column">
+      <div class="divTableCell">
+        <div class="disabled-mode-cell" title="Disabled">DMR2YSF</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="mode_flex row">
+    <div class="mode_flex column">
+      <div class="divTableCell">
+        <div class="disabled-mode-cell" title="Disabled">YSF2DMR</div>
+      </div>
+    </div>
+    <div class="mode_flex column">
+      <div class="divTableCell">
+        <div class="disabled-mode-cell" title="Disabled">YSF2NXDN</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="mode_flex row">
+    <div class="mode_flex column">
+      <div class="divTableCell">
+        <div class="disabled-mode-cell" title="Disabled">YSF2P25</div>
+      </div>
+    </div>
+    <div class="mode_flex column">
+      <div class="divTableCell">
+        <div class="disabled-mode-cell" title="Disabled">APRS Net</div>
+      </div>
+    </div>
+  </div>
+
+</div>
+
+<br />
+
+<div class="divTable">
+  <div class="divTableHead">DMR状态</div>
+  <div class="divTableBody">
+        <div class="divTableRow center">
+      <div class="divTableHeadCell">TS1</div>
+      <div class='divTableCell cell_content middle active-mode-cell' title='Time Slot 1 Enabled' style='border: .5px solid #adadad;'>Enabled</div>
+    </div>
+        <div class="divTableRow center">
+      <div class="divTableHeadCell">TS2</div>
+      <div class='divTableCell cell_content middle active-mode-cell' title='Time Slot 2 Enabled' style='border: .5px solid #adadad;'>Enabled</div>
+    </div>
+    
+        </div>
+    <div class="divTableRow center">
+      <div class="divTableHeadCell">DMR ID</div>
+      <div class="divTableCell cell_content" style="background: #f7f7f7;">8600006</div>
+    </div>
+    <div class="divTableRow center">
+      <div class="divTableHeadCell">DMR CC</div>
+      <div class="divTableCell cell_content" style="background: #f7f7f7;">15</div>
+    </div>
+</div>
+<div class="divTable">
+        <div class="divTableHead">DMR主机</div>
+        <div class="divTableBody">
+        <div class='divTableRow center'><div class='divTableCell'><div style='background: #f7f7f7;' title="DMR+ 8601 China: DMR net2 (8601.radiowo.com:62031)">DMR+ 8601 China</div></div></div>
+      </div>
+    </div>
+<br />
+</div>
+</div>
+<div class="content">
+<script type="text/javascript">
+function setLastCaller(obj) {
+    if (obj.checked) {
+        $.ajax({
+				success: function(data) { 
+     				    $('#lcmsg').html(data).fadeIn('slow');
+				    $('#lcmsg').html("<div style='padding:8px;font-style:italic;font-weight:bold;'>For optimal performance, the number of Last Heard rows will be decreased while Caller Details function is enabled.</div>").fadeIn('slow')
+     				    $('#lcmsg').delay(4000).fadeOut('slow');
+				},
+                	        type: "POST",
+  	          	        url: '/mmdvmhost/callerdetails_ajax.php',
+                	        data:{action:'enable'},
+         	             });    }
+    else {
+        $.ajax({
+				success: function(data) { 
+     				    $('#lcmsg').html(data).fadeIn('slow');
+				    $('#lcmsg').html("<div style='padding:8px;font-style:italic;font-weight:bold;'>Caller Details function disabled. Increasing Last Heard table rows to user preference (if set) or default (40).</div>").fadeIn('slow')
+     				    $('#lcmsg').delay(4000).fadeOut('slow');
+				},
+	                        type: "POST",
+	                        url: '/mmdvmhost/callerdetails_ajax.php',
+	                        data:{action:'disable'},
+	                      });    }
+}
+</script>
+<div id="lcmsg" style="background:#d6d6d6;color:black; margin:0 0 10px 0;"></div>
+<script>
+		      async function fetchData(url, targetElement) {
+		        try {
+		          const response = await fetch(url);
+		          const data = await response.text();
+		          $(targetElement).html(data);
+		        } catch (error) {
+		          console.error(`Error fetching data from ${url}:`, error);
+		        }
+		      }
+                      function reloadDynData() {
+                        fetchData("/mmdvmhost/last_heard_table.php", "#lastHeard");
+                        fetchData("/mmdvmhost/local_tx_table.php", "#localTxs");fetchData("/mmdvmhost/caller_details_table.php", "#liveCallerDeets");
+                      }reloadDynDataInterval = 1500;reloadDynDataId = setInterval(reloadDynData, reloadDynDataInterval);
+                    </script><script>
+function setLHTGnames(obj) {
+    if (obj.checked) {
+        $.ajax({
+                                success: function(data) { 
+                                    $('#lcmsg').html(data).fadeIn('slow');
+                                    $('#lcmsg').html("<div style='padding:8px;font-style:italic;font-weight:bold;'>Talkgroup Names display enabled: Please wait until data populated. For optimal performance, the number of Last Heard rows will be decreased while TG Names function is enabled.</div>").fadeIn('slow')
+                                    $('#lcmsg').delay(4000).fadeOut('slow');
+                                },
+                	        type: "POST",
+  	          	        url: '/mmdvmhost/tgnames_ajax.php',
+                	        data:{action:'enable'},
+         	             });    }
+    else {
+        $.ajax({
+                                success: function(data) { 
+                                    $('#lcmsg').html(data).fadeIn('slow');
+                                    $('#lcmsg').html("<div style='padding:8px;font-style:italic;font-weight:bold;'>Talkgroup Names display disabled: Please wait until data is cleared. Increasing Last Heard table rows to user preference (if set) or default (40).</div>").fadeIn('slow')
+                                    $('#lcmsg').delay(4000).fadeOut('slow');
+                                },
+	                        type: "POST",
+	                        url: '/mmdvmhost/tgnames_ajax.php',
+	                        data:{action:'disable'},
+	                      });    }
+}
+</script>
+<div id="liveCallerDeets">
+</div>
+<div id="lastHeard">
+</div>
+<div id="localTxs" style="margin-top: 20px;">
+</div>
+	</div>
+        <div class="footer">
+           Get WPSD Help: <a href="https://w0chp.radio/wpsd-faqs/" target="_new">FAQs</a> &bull; <a href="https://manual.wpsd.radio/" target="_new">User Manual</a> &bull; <a href="https://www.facebook.com/groups/wpsdproject/" target="_new">Facebook Group</a> &bull; <a href="https://discord.gg/b8Hv5ygPdF" target="_new">Discord Server</a><br><br><a href="https://wpsd.radio/">WPSD</a> Made in Winona, Minn. USA by Chip Cuccio, <code>W0CHP</code> &copy; 2020-2025 -- WPSD Project <a href="https://w0chp.radio/wpsd/#credits" target="_new">Credits</a>        </div>
+<script>
+executeBackgroundTasks();
+reloadDateTime();
+if (typeof reloadDynData === 'function') reloadDynData();
+</script>
+        </body>
+</html>

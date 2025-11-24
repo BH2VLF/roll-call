@@ -1,0 +1,40 @@
+2025-10-03 19:55:32,256 - INFO - 开始测试通过API上传CSV文件的功能
+2025-10-03 19:55:32,258 - INFO - 测试文件扩展名: .csv
+2025-10-03 19:55:32,259 - INFO - 准备上传文件: test_data\test_csv_import.csv
+2025-10-03 19:55:32,259 - INFO - 向API发送请求: http://localhost:4567/api/upload
+2025-10-03 19:55:34,300 - INFO - API响应状态码: 400
+2025-10-03 19:55:34,300 - INFO - API响应内容: {"error":"\u4e0d\u652f\u6301\u7684\u6587\u4ef6\u7c7b\u578b\uff0c\u53ea\u652f\u6301: db, zip"}
+
+2025-10-03 19:55:34,306 - INFO - 已清理测试文件: test_data\test_csv_import.csv
+2025-10-03 19:57:17,763 - INFO - 开始测试通过API上传CSV文件的功能
+2025-10-03 19:57:17,765 - INFO - 测试文件扩展名: .csv
+2025-10-03 19:57:17,766 - INFO - 准备上传文件: test_data\test_csv_import.csv
+2025-10-03 19:57:17,766 - INFO - 向API发送请求: http://localhost:4567/api/upload
+2025-10-03 19:57:19,809 - INFO - API响应状态码: 400
+2025-10-03 19:57:19,809 - INFO - API响应内容: {"error":"\u4e0d\u652f\u6301\u7684\u6587\u4ef6\u7c7b\u578b\uff0c\u53ea\u652f\u6301: db, zip"}
+
+2025-10-03 19:57:19,829 - INFO - 已清理测试文件: test_data\test_csv_import.csv
+2025-10-03 19:59:49,598 - INFO - 开始测试通过API上传CSV文件的功能
+2025-10-03 19:59:49,600 - INFO - 测试文件扩展名: .csv
+2025-10-03 19:59:49,600 - INFO - 准备上传文件: test_data\test_csv_import.csv
+2025-10-03 19:59:49,601 - INFO - 向API发送请求: http://localhost:4567/api/upload
+2025-10-03 19:59:51,629 - INFO - API响应状态码: 400
+2025-10-03 19:59:51,629 - INFO - API响应内容: {"error":"\u4e0d\u652f\u6301\u7684\u6587\u4ef6\u7c7b\u578b\uff0c\u53ea\u652f\u6301: db, zip"}
+
+2025-10-03 19:59:51,636 - INFO - 已清理测试文件: test_data\test_csv_import.csv
+2025-10-03 20:05:06,812 - INFO - 开始测试通过API上传CSV文件的功能
+2025-10-03 20:05:06,814 - INFO - 测试文件扩展名: .csv
+2025-10-03 20:05:06,814 - INFO - 准备上传文件: test_data\test_csv_import.csv
+2025-10-03 20:05:06,815 - INFO - 向API发送请求: http://localhost:4567/api/upload
+2025-10-03 20:05:08,860 - INFO - API响应状态码: 400
+2025-10-03 20:05:08,861 - INFO - API响应内容: {"error":"\u4e0d\u652f\u6301\u7684\u6587\u4ef6\u7c7b\u578b\uff0c\u53ea\u652f\u6301: db, zip"}
+
+2025-10-03 20:05:08,876 - INFO - 已清理测试文件: test_data\test_csv_import.csv
+2025-10-03 20:06:41,322 - INFO - 开始测试通过API上传CSV文件的功能
+2025-10-03 20:06:41,324 - INFO - 测试文件扩展名: .csv
+2025-10-03 20:06:41,324 - INFO - 准备上传文件: test_data\test_csv_import.csv
+2025-10-03 20:06:41,325 - INFO - 向API发送请求: http://localhost:4567/api/upload
+2025-10-03 20:06:43,379 - INFO - API响应状态码: 400
+2025-10-03 20:06:43,379 - INFO - API响应内容: {"error":"\u4e0d\u652f\u6301\u7684\u6587\u4ef6\u7c7b\u578b\uff0c\u53ea\u652f\u6301: db, zip"}
+
+2025-10-03 20:06:43,389 - INFO - 已清理测试文件: test_data\test_csv_import.csv

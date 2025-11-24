@@ -1,0 +1,33 @@
+﻿python : 292 INFO: PyInstaller: 6.16.0, contrib hooks: 2025.9
+所在位置 行:1 字符: 1
++ python -m PyInstaller --noconfirm --windowed --icon "CRAC.ico" --name ...
++ ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (292 INFO: PyIns...b hooks: 2025.9:String) [], Re 
+   moteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+293 INFO: Python: 3.13.7
+326 INFO: Platform: Windows-10-10.0.19045-SP0
+326 INFO: Python environment: C:\Users\Administrator\AppData\Local\Programs\Python\Python313
+327 INFO: wrote D:\编程\cs\roll_call_app1.spec
+332 INFO: Module search paths (PYTHONPATH):
+['D:\\编程\\cs',
+ 'C:\\Users\\Administrator\\AppData\\Local\\Programs\\Python\\Python313\\python313.zip',
+ 'C:\\Users\\Administrator\\AppData\\Local\\Programs\\Python\\Python313\\DLLs',
+ 'C:\\Users\\Administrator\\AppData\\Local\\Programs\\Python\\Python313\\Lib',
+ 'C:\\Users\\Administrator\\AppData\\Local\\Programs\\Python\\Python313',
+ 'C:\\Users\\Administrator\\AppData\\Local\\Programs\\Python\\Python313\\Lib\\site-packages',
+ 'C:\\Users\\Administrator\\AppData\\Local\\Programs\\Python\\Python313\\Lib\\site-packages\\s
+etuptools\\_vendor',
+ 'D:\\编程\\cs']
+916 INFO: checking Analysis
+1075 INFO: checking PYZ
+1123 INFO: checking PKG
+1124 INFO: Bootloader C:\Users\Administrator\AppData\Local\Programs\Python\Python313\Lib\site-
+packages\PyInstaller\bootloader\Windows-64bit-intel\runw.exe
+1125 INFO: checking EXE
+1143 INFO: checking COLLECT
+1160 INFO: Removing dir D:\编程\cs\dist\roll_call_app1
+1331 INFO: Building COLLECT COLLECT-00.toc
+4061 INFO: Building COLLECT COLLECT-00.toc completed successfully.
+4190 INFO: Build complete! The results are available in: D:\编程\cs\dist

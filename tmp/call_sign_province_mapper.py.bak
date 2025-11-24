@@ -1,0 +1,129 @@
+# 呼号前缀与省份映射模块
+
+import os
+from chinese_call_sign_database import ChineseCallSignDatabase
+
+class CallSignProvinceMapper:
+    # 呼号前缀与省份对应关系字典
+    # 根据中国业余无线电呼号规则，数字部分代表地区
+    number_province_map = {
+        '0': '澳门特别行政区',
+        '1': '北京市',
+        '2': '河北省',
+        '3': '内蒙古自治区',
+        '4': '山西省',
+        '5': '山东省',
+        '6': '河南省',
+        '7': '辽宁省',
+        '8': '吉林省',
+        '9': '黑龙江省',
+        'A': '江苏省',
+        'B': '浙江省',
+        'C': '安徽省',
+        'D': '福建省',
+        'E': '江西省',
+        'F': '湖北省',
+        'G': '湖南省',
+        'H': '广东省',
+        'I': '广西壮族自治区',
+        'J': '海南省',
+        'K': '四川省',
+        'L': '贵州省',
+        'M': '云南省',
+        'N': '西藏自治区',
+        'O': '陕西省',
+        'P': '甘肃省',
+        'Q': '青海省',
+        'R': '宁夏回族自治区',
+        'S': '新疆维吾尔自治区',
+        'T': '台湾省',
+        'U': '香港特别行政区'
+    }
+    
+    # 两位代码与省份对应关系字典
+    two_digit_code_map = {
+        # 东北地区
+        '2A': '黑龙江省', '2B': '黑龙江省', '2C': '黑龙江省', '2D': '黑龙江省',
+        '2E': '黑龙江省', '2F': '黑龙江省', '2G': '黑龙江省', '2H': '黑龙江省',
+        '2I': '吉林省', '2J': '吉林省', '2K': '吉林省', '2L': '吉林省',
+        '2M': '吉林省', '2N': '吉林省', '2O': '吉林省', '2P': '吉林省',
+        '2Q': '吉林省', '2R': '吉林省', '2S': '吉林省', '2T': '吉林省',
+        '2U': '吉林省', '2V': '辽宁省', '2W': '辽宁省', '2X': '辽宁省',
+        '2Y': '辽宁省', '2Z': '辽宁省',
+        # 华北地区
+        '1': '北京市', '3A': '天津市', '3B': '河北省', '3C': '河北省',
+        '3D': '河北省', '3E': '河北省', '3F': '河北省', '3G': '河北省',
+        '3H': '河北省', '3I': '河北省', '3J': '河北省', '3K': '河北省',
+        '3L': '山西省', '3M': '山西省', '3N': '山西省', '3O': '山西省',
+        '3P': '山西省', '3Q': '山西省', '3R': '山西省', '3S': '山西省',
+        '3T': '山西省', '3U': '山西省', '3V': '内蒙古自治区', '3W': '内蒙古自治区',
+        '3X': '内蒙古自治区', '3Y': '内蒙古自治区', '3Z': '内蒙古自治区',
+        # 华东地区
+        '4A': '上海市', '4B': '江苏省', '4C': '江苏省', '4D': '江苏省',
+        '4E': '江苏省', '4F': '江苏省', '4G': '江苏省', '4H': '江苏省',
+        '4I': '江苏省', '4J': '江苏省', '4K': '江苏省', '4L': '江苏省',
+        '4M': '江苏省', '4N': '江苏省', '4O': '江苏省', '4P': '江苏省',
+        '4Q': '江苏省', '4R': '江苏省', '4S': '江苏省', '4T': '江苏省',
+        '4U': '江苏省', '4V': '江苏省', '4W': '江苏省', '4X': '江苏省',
+        '4Y': '江苏省', '4Z': '江苏省',
+        '5A': '浙江省', '5B': '浙江省', '5C': '浙江省', '5D': '浙江省',
+        '5E': '浙江省', '5F': '浙江省', '5G': '浙江省', '5H': '浙江省',
+        '5I': '浙江省', '5J': '浙江省', '5K': '浙江省', '5L': '浙江省',
+        '5M': '浙江省', '5N': '浙江省', '5O': '浙江省', '5P': '浙江省',
+        '5Q': '浙江省', '5R': '浙江省', '5S': '浙江省', '5T': '浙江省',
+        '5U': '浙江省', '5V': '浙江省', '5W': '浙江省', '5X': '浙江省',
+        '5Y': '浙江省', '5Z': '浙江省',
+        # 其他地区可以继续添加...
+    }
+    
+    # 数据库实例
+    _db_instance = None
+    
+    @classmethod
+    def get_db_instance(cls):
+        """获取数据库实例，懒加载模式，连接到主数据库"""
+        if cls._db_instance is None:
+            try:
+                cls._db_instance = ChineseCallSignDatabase('call_sign_history.db')
+            except Exception as e:
+                print(f"初始化中国呼号识别数据库失败: {str(e)}")
+                cls._db_instance = False  # 标记为初始化失败
+        return cls._db_instance
+    
+    @staticmethod
+    def recognize_province(call_sign):
+        """
+        根据呼号前缀识别对应的省份
+        输入：呼号字符串
+        输出：省份名称字符串或空字符串
+        """
+        if not call_sign or len(call_sign) < 3:
+            return ""
+        
+        # 确保呼号以B开头（中国呼号）
+        if call_sign[0].upper() != 'B':
+            return ""
+        
+        # 第一步：优先使用备用映射表中的两位代码进行匹配（性能更好）
+        if len(call_sign) >= 4:
+            two_digit_code = call_sign[2:4].upper()
+            if two_digit_code in CallSignProvinceMapper.two_digit_code_map:
+                return CallSignProvinceMapper.two_digit_code_map[two_digit_code]
+        
+        # 第二步：尝试使用数据库进行识别
+        db = CallSignProvinceMapper.get_db_instance()
+        if db and db != False:
+            try:
+                info = db.get_call_sign_info(call_sign)
+                if info and 'district' in info:
+                    return info['district']
+            except Exception as e:
+                print(f"使用数据库识别呼号失败: {str(e)}")
+        
+        # 第三步：如果2位代码和数据库匹配都失败，回退到检查单个字符
+        for i in range(2, len(call_sign)):
+            char = call_sign[i].upper()
+            if char in CallSignProvinceMapper.number_province_map:
+                return CallSignProvinceMapper.number_province_map[char]
+        
+        return ""

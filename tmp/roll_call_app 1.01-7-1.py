@@ -1,0 +1,4959 @@
+import tkinter as tk
+import sys
+import os
+
+# 添加tools目录到Python路径
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'tools'))
+
+from tkinter import ttk, messagebox, filedialog
+from datetime import datetime, timedelta
+import sqlite3
+import re
+import pickle
+import configparser
+import threading
+import requests
+import hashlib
+import time
+import csv
+# 用于PDF导出的库
+from reportlab.lib.pagesizes import letter
+from reportlab.lib.styles import getSampleStyleSheet
+from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer
+from reportlab.lib import colors
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.ttfonts import TTFont
+# 用于JPEG导出的库
+from PIL import Image, ImageDraw, ImageFont
+# 用于DOCX导出的库
+import docx
+
+# 导入抓取盒子工具模块
+import pi_star_http_test
+
+
+# 尝试从配置文件读取API_BASE_URL
+def load_api_base_url():
+    """从配置文件读取API基础URL，如果不存在则使用默认值"""
+    config = configparser.ConfigParser()
+    config_file = "app_config.ini"
+    default_url = 'http://127.0.0.1:4567'
+    
+    if os.path.exists(config_file):
+        config.read(config_file, encoding='utf-8')
+        if "Settings" in config and "api_base_url" in config["Settings"]:
+            return config["Settings"]["api_base_url"]
+    
+    # 如果配置文件不存在或没有设置API URL，保存默认值
+    if not os.path.exists(config_file):
+        config["Settings"] = {"api_base_url": default_url}
+        with open(config_file, "w") as f:
+            config.write(f)
+    elif "Settings" not in config:
+        config["Settings"] = {"api_base_url": default_url}
+        with open(config_file, "w") as f:
+            config.write(f)
+    
+    return default_url
+
+# 服务器API基础URL
+API_BASE_URL = load_api_base_url()
+
+# 客户端版本号
+CLIENT_VERSION = "1.0.4"
+
+class RollCallApp:
+    def __init__(self, root):
+        self.root = root
+        self.root.title("业余无线电台网点名软件")
+        self.root.geometry("1200x600")
+        self.root.minsize(1024, 768)
+        
+        # 当点击窗口关闭按钮时，显示提示信息
+        self.root.protocol("WM_DELETE_WINDOW", self.on_window_close)
+        
+        # 创建菜单
+        self.create_menu()
+        
+        # 初始化数据库
+        self.init_database()
+        
+        # 初始化城市数据
+        self.init_city_data()
+        
+        # 设置中文字体支持
+        self.style = ttk.Style()
+        self.style.configure("Treeview.Heading", font=("SimHei", 10, "bold"))
+        self.style.configure("Treeview", font=("SimHei", 10))
+        self.style.configure("TLabel", font=("SimHei", 10))
+        self.style.configure("TButton", font=("SimHei", 10))
+        self.style.configure("TEntry", font=("SimHei", 10))
+        
+        # 为确认时间列创建特殊样式（放大字体）
+        self.style.configure("Time.Treeview.Cell", font=("SimHei", 12, "bold"))
+        
+        # 数据存储
+        self.records = []
+        self.current_rank = 1
+        self.qth_pinyin_converting = False  # 防止转换循环的标志
+        self.updating_call_sign = False  # 防止呼号更新循环的标志
+        self.updating_access_method = False  # 防止接入方式更新循环的标志
+        self.updating_operator_call_sign = False  # 防止主控呼号更新循环的标志
+        
+        # 接入方式映射（数字到文本）
+        self.access_method_map = {
+            "1": "数字中继接入",
+            "2": "热点盒子接入",
+            "3": "ROIP直通",
+            "4": "软件接入",
+            "5": "模拟中继",
+            "6": "模拟直频",
+            "7": "短波CW",
+            "8": "短波SSB",
+            "9": "短波FM" 
+        }
+        
+        # 创建主框架
+        self.main_frame = ttk.Frame(root, padding="10")
+        self.main_frame.pack(fill=tk.BOTH, expand=True)
+        
+        # 创建台网点名输入区域
+        self.create_station_name_frame()
+        
+        # 创建输入区域
+        self.create_input_frame()
+        
+        # 创建显示区域
+        self.create_display_frame()
+        
+        # 创建按钮区域
+        self.create_button_frame()
+        
+        # 创建历史记录提示框
+        self.history_tooltip = ttk.Label(
+            self.main_frame, 
+            text="", 
+            font=("SimHei", 9),
+            foreground="#666666",
+            justify=tk.LEFT
+        )
+        self.history_tooltip.pack(fill=tk.X, pady=2)
+        
+        # 添加版权信息（新增）
+        self.copyright_label = ttk.Label(
+            self.main_frame, 
+            text="版权所有 © 国服8601   开发者 BH2VLF", 
+            font=("SimHei", 9, "italic"),
+            foreground="#888888",
+            cursor="hand2"  # 鼠标悬停时显示手型光标
+        )
+        self.copyright_label.pack(side=tk.BOTTOM, pady=5)
+        
+        # 初始化点击计数器
+        self.copyright_click_count = 0
+        
+        # 绑定点击事件
+        self.copyright_label.bind("<Button-1>", self.on_copyright_click)
+    
+    def create_station_name_frame(self):
+        """创建台网点名输入区域"""
+        station_frame = ttk.LabelFrame(self.main_frame, text="台网信息", padding="10")
+        station_frame.pack(fill=tk.X, pady=5)
+        
+        # 台网点名输入
+        ttk.Label(station_frame, text="台网点名:").grid(row=0, column=0, padx=5, pady=5, sticky=tk.W)
+        self.station_name_var = tk.StringVar()
+        self.station_name_entry = ttk.Entry(station_frame, textvariable=self.station_name_var, width=30)
+        self.station_name_entry.grid(row=0, column=1, padx=5, pady=5, sticky=tk.W)
+        
+        # 主控呼号输入
+        ttk.Label(station_frame, text="主控呼号:").grid(row=0, column=2, padx=5, pady=5, sticky=tk.W)
+        self.operator_call_sign_var = tk.StringVar()
+        self.operator_call_sign_entry = ttk.Entry(station_frame, textvariable=self.operator_call_sign_var, width=15)
+        self.operator_call_sign_entry.grid(row=0, column=3, padx=5, pady=5, sticky=tk.W)
+        
+        # 绑定主控呼号输入事件，实现实时大写转换
+        self.operator_call_sign_var.trace_add("write", self.on_operator_call_sign_change)
+        
+        # 台网类型单选按钮
+        self.network_type_var = tk.StringVar(value="模拟台网")  # 默认选择模拟台网
+        digital_radio_button = ttk.Radiobutton(station_frame, text="数字台网", variable=self.network_type_var, value="数字台网")
+        digital_radio_button.grid(row=0, column=4, padx=5, pady=5, sticky=tk.W)
+        
+        analog_radio_button = ttk.Radiobutton(station_frame, text="模拟台网", variable=self.network_type_var, value="模拟台网")
+        analog_radio_button.grid(row=0, column=5, padx=5, pady=5, sticky=tk.W)
+        
+        # 确认按钮
+        self.confirm_button = ttk.Button(station_frame, text="确认", command=self.on_confirm, width=10)
+        self.confirm_button.grid(row=0, column=6, padx=5, pady=5, sticky=tk.W)
+        
+        # 设置焦点到台网点名输入框
+        self.station_name_entry.focus()
+        
+        # 绑定回车键跳转到主控呼号输入
+        self.station_name_entry.bind('<Return>', lambda event: self.operator_call_sign_entry.focus())
+        # 绑定主控呼号输入框回车键到确认按钮
+        self.operator_call_sign_entry.bind('<Return>', lambda event: self.on_confirm())
+        
+        # 监听台网类型变化，控制备选框的显示/隐藏
+        self.network_type_var.trace_add("write", self.on_network_type_change)
+        
+        # 创建抓取盒子区域
+        self.create_digital_network_frame()
+        
+
+    
+
+
+
+    
+
+        
+    def on_network_type_change(self, *args):
+        """台网类型变化时的处理函数"""
+        network_type = self.network_type_var.get()
+        
+        # 模拟台网状态下，天馈参数可编辑
+        if hasattr(self, 'antenna_entry'):
+            self.antenna_entry.config(state='normal' if network_type == "模拟台网" else 'disabled')
+        
+        # 更新接入方式列表显示
+        if hasattr(self, 'access_method_label'):
+            if network_type == "模拟台网":
+                self.access_method_label.config(
+                    text="接入方式列表: 4-软件接入, 5-模拟中继, 6-模拟直频, 7-短波CW, 8-短波SSB, 9-短波FM"
+                )
+            else:
+                self.access_method_label.config(
+                    text="接入方式列表: 1-数字中继接入, 2-热点盒子接入, 3-ROIP直通, 4-软件接入"
+                )
+        
+        # 控制抓取盒子区域的显示/隐藏
+        if hasattr(self, 'digital_network_frame'):
+            if network_type == "数字台网":
+                # 确保抓取盒子区域在台网信息和输入信息之间
+                # 先确保框架被显示
+                if self.digital_network_frame.winfo_manager() == '':
+                    # 获取主框架中的所有子组件
+                    children = list(self.main_frame.children.values())
+                    # 查找台网信息框架和输入框架
+                    station_frame = None
+                    input_frame = None
+                    
+                    for child in children:
+                        if isinstance(child, ttk.LabelFrame) and child['text'] == "台网信息":
+                            station_frame = child
+                        elif hasattr(self, 'input_frame') and child == self.input_frame:
+                            input_frame = child
+                    
+                    # 如果找到了输入框架，就在它之前放置抓取盒子区域
+                    if input_frame:
+                        self.digital_network_frame.pack(fill=tk.X, pady=5, before=input_frame)
+                    else:
+                        # 否则就正常放置
+                        self.digital_network_frame.pack(fill=tk.X, pady=5)
+            else:
+                self.digital_network_frame.pack_forget()
+        
+
+        
+    def on_confirm(self):
+        """确认按钮点击事件处理"""
+        station_name = self.station_name_var.get().strip()
+        operator_call_sign = self.operator_call_sign_var.get().strip()
+        network_type = self.network_type_var.get()  # 获取台网类型
+        
+        if not station_name:
+            messagebox.showwarning("警告", "请输入台网点名")
+            return
+        
+        if not operator_call_sign:
+            messagebox.showwarning("警告", "请输入主控呼号")
+            return
+        
+        # 创建一个以主控呼号为名字的数据库，并生成call_sign_library表
+        db_status = ""
+        try:
+            # 创建数据库连接 (以主控呼号为文件名)
+            db_filename = f"{operator_call_sign}.db"
+            # 连接数据库，若不存在则创建
+            operator_conn = sqlite3.connect(db_filename)
+            operator_cursor = operator_conn.cursor()
+            
+            # 创建呼号库表
+            operator_cursor.execute('''
+            CREATE TABLE IF NOT EXISTS call_sign_library (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                call_sign TEXT UNIQUE NOT NULL,
+                qth TEXT,
+                equipment TEXT,
+                power TEXT,
+                antenna TEXT
+            )
+            ''')
+            
+            # 提交并关闭连接
+            operator_conn.commit()
+            operator_conn.close()
+            
+            db_status = f"已创建上传数据库: {db_filename}\n并生成call_sign_library表\n\n"
+        except sqlite3.Error as e:
+            messagebox.showerror("数据库错误", f"创建上传数据库失败: {str(e)}")
+            # 即使数据库创建失败，仍然继续显示确认信息
+        
+        # 合并提示信息，包含台网类型
+        messagebox.showinfo("确认成功", f"{db_status}台网点名: {station_name}\n主控呼号: {operator_call_sign}\n台网类型: {network_type}\n已确认")
+        
+        # 跳转到呼号输入
+        if hasattr(self, 'call_sign_entry'):
+            self.call_sign_entry.focus()
+        
+    def init_city_data(self):
+        """初始化全国城市数据，优先从缓存文件加载，缓存不存在时从数据库加载"""
+        # 首先尝试从缓存文件加载数据
+        try:
+            if os.path.exists('city_data.pkl'):
+                with open('city_data.pkl', 'rb') as f:
+                    cached_data = pickle.load(f)
+                    self.provinces = cached_data['provinces']
+                    self.city_list = cached_data['city_list']
+                    self.city_pinyin_map = cached_data['city_pinyin_map']
+                    # 加载区县映射
+                    if 'district_map' in cached_data:
+                        self.district_map = cached_data['district_map']
+                    else:
+                        self.district_map = {}
+                    
+                    # 检查district_map是否为空，如果为空则继续从数据库加载
+                    if not self.district_map or len(self.district_map) == 0:
+                        print("缓存中的区县数据为空，继续从数据库加载")
+                    else:
+                        print(f"成功从缓存加载了{len(self.provinces)}个省份, {sum(len(cities) for cities in self.city_list.values())}个城市和{sum(len(districts) for districts in self.district_map.values())}个区县")
+                        return  # 成功加载缓存后直接返回
+        except Exception as e:
+            print(f"从缓存加载城市数据失败: {str(e)}")
+            # 缓存加载失败，继续从数据库加载
+            self.district_map = {}  # 初始化区县映射
+        
+        try:
+            # 定义特殊城市映射（在方法开始就定义，确保在任何地方都能访问）
+            special_mappings = {
+                "beijing": "北京市",
+                "bj": "北京市",
+                "shanghai": "上海市",
+                "sh": "上海市",
+                "tianjin": "天津市",
+                "tj": "天津市",
+                "chongqing": "重庆市",
+                "cq": "重庆市"
+            }
+            
+            # 从数据库加载城市数据
+            self.cursor.execute('SELECT DISTINCT "省" FROM qth_data')
+            provinces = self.cursor.fetchall()
+            self.provinces = [p[0] for p in provinces if p[0]]
+            
+            # 初始化城市列表和区县映射
+            self.city_list = {}
+            self.district_map = {}
+            
+            for province in self.provinces:
+                self.cursor.execute('SELECT DISTINCT "市" FROM qth_data WHERE "省" = ?', (province,))
+                cities = self.cursor.fetchall()
+                self.city_list[province] = [c[0] for c in cities if c[0]]
+                
+                # 初始化区县映射
+                for city in self.city_list[province]:
+                    self.cursor.execute('SELECT DISTINCT "区" FROM qth_data WHERE "省" = ? AND "市" = ?', (province, city))
+                    districts = self.cursor.fetchall()
+                    self.district_map[(province, city)] = [d[0] for d in districts if d[0]]
+            
+            # 初始化城市拼音映射表
+            self.city_pinyin_map = {}
+            
+            # 获取所有城市数据，包括拼音信息
+            self.cursor.execute('SELECT "市", "首字母" FROM qth_data')
+            city_data = self.cursor.fetchall()
+            
+            for city, initials in city_data:
+                if city:
+                    # 移除"市"、"自治州"、"地区"等后缀
+                    city_base = city.replace("市", "").replace("自治州", "").replace("地区", "").lower()
+                    
+                    # 添加完整拼音映射
+                    self.city_pinyin_map[city_base] = city
+                    
+                    # 添加首字母映射（如果有），确保首字母映射优先级更高
+                    if initials:
+                        # 确保首字母映射不会被其他映射覆盖
+                        if initials.lower() in self.city_pinyin_map:
+                            # 检查现有值是否为特殊映射，如果不是则替换为当前城市
+                            if self.city_pinyin_map[initials.lower()] not in special_mappings.values():
+                                self.city_pinyin_map[initials.lower()] = city
+                        else:
+                            self.city_pinyin_map[initials.lower()] = city
+                            
+                    # 针对有多个汉字的城市，提取每个汉字的声母组合作为额外的映射
+                    if len(city_base) > 1:
+                        try:
+                            # 尝试从城市名称提取声母
+                            # 这里假设有一个简单的声母提取方法
+                            city_name_without_suffix = city.replace("市", "").replace("自治州", "").replace("地区", "")
+                            # 简单实现：取每个汉字拼音的第一个字母
+                            # 注意：这是一个简化实现，实际应用中可能需要更复杂的拼音转换库
+                            syllables = re.findall(r'[a-zA-Zāáǎàēéěèīíǐìōóǒòūúǔùǖǘǚǜü]+', city_base)
+                            if syllables:
+                                combined_initials = ''.join([s[0] for s in syllables])
+                                if combined_initials and combined_initials.lower() not in self.city_pinyin_map:
+                                    self.city_pinyin_map[combined_initials.lower()] = city
+                        except:
+                            pass  # 提取失败时忽略
+            
+            # 添加一些常用的特殊城市映射（如果数据库中没有）
+            for pinyin, city in special_mappings.items():
+                if pinyin not in self.city_pinyin_map:
+                    self.city_pinyin_map[pinyin] = city
+            
+            print(f"成功从数据库加载了{len(self.provinces)}个省份, {sum(len(cities) for cities in self.city_list.values())}个城市和{sum(len(districts) for districts in self.district_map.values())}个区县")
+        except sqlite3.Error as e:
+            print(f"从数据库加载城市数据失败: {str(e)}")
+            # 如果数据库加载失败，使用最小化的默认数据
+            self.provinces = ["北京市", "上海市", "广州市", "深圳市"]
+            self.city_list = {
+                "北京市": ["北京市"],
+                "上海市": ["上海市"],
+                "广州市": ["广州市"],
+                "深圳市": ["深圳市"]
+            }
+            self.city_pinyin_map = {
+                "beijing": "北京市",
+                "bj": "北京市",
+                "shanghai": "上海市",
+                "sh": "上海市",
+                "guangzhou": "广州市",
+                "gz": "广州市",
+                "shenzhen": "深圳市",
+                "sz": "深圳市"
+            }
+            self.district_map = {}  # 初始化区县映射
+        except Exception as e:
+            print(f"初始化城市数据时发生错误: {str(e)}")
+            # 极端情况下的最小化默认数据
+            self.provinces = ["北京市"]
+            self.city_list = {"北京市": ["北京市"]}
+            self.city_pinyin_map = {
+                "beijing": "北京市", 
+                "bj": "北京市"
+            }
+            self.district_map = {}  # 初始化区县映射
+        
+        # 自动补全剩余城市的拼音映射
+        for province, cities in self.city_list.items():
+            for city in cities:
+                if city not in self.city_pinyin_map.values():
+                    city_pinyin = city.replace("市", "").replace("自治州", "").replace("地区", "").lower()
+                    self.city_pinyin_map[city_pinyin] = city
+        
+        # 缓存城市数据
+        try:
+            with open('city_data.pkl', 'wb') as f:
+                pickle.dump({
+                    'provinces': self.provinces,
+                    'city_list': self.city_list,
+                    'city_pinyin_map': self.city_pinyin_map,
+                    'district_map': self.district_map
+                }, f)
+        except:
+            pass  # 缓存失败不影响程序运行
+    
+    def init_database(self):
+        """初始化SQLite数据库（本地数据库），包含功率字段"""
+        try:
+            # 连接本地数据库，若不存在则创建
+            self.conn = sqlite3.connect('call_sign_history.db')
+            self.cursor = self.conn.cursor()
+            
+            # 检查admin表是否存在
+            self.cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='admin'")
+            table_exists = self.cursor.fetchone()
+            
+            if not table_exists:
+                # 创建管理员表，存储管理员密码（使用哈希加密）
+                # 注意：这里不添加NOT NULL约束，以确保兼容性
+                self.cursor.execute('''
+                CREATE TABLE IF NOT EXISTS admin (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    password_hash TEXT,
+                    password TEXT,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+                ''')
+                
+                # 初始化管理员密码为 'admin123'，并进行哈希加密
+                password_hash = hashlib.sha256('admin123'.encode()).hexdigest()
+                # 只存储哈希密码，不存储明文密码
+                self.cursor.execute("INSERT INTO admin (password_hash) VALUES (?)", (password_hash,))
+            else:
+                # 检查表中是否有password_hash列
+                self.cursor.execute("PRAGMA table_info(admin)")
+                columns = [column[1] for column in self.cursor.fetchall()]
+                
+                # 如果没有password_hash列，添加password_hash列
+                if 'password_hash' not in columns:
+                    self.cursor.execute("ALTER TABLE admin ADD COLUMN password_hash TEXT")
+                    
+                    # 如果有password列，读取现有明文密码并转换为哈希值
+                    if 'password' in columns:
+                        self.cursor.execute("SELECT id, password FROM admin")
+                        old_passwords = self.cursor.fetchall()
+                        
+                        for row in old_passwords:
+                            if row[1]:  # 如果密码不为空
+                                password_hash = hashlib.sha256(row[1].encode()).hexdigest()
+                                self.cursor.execute("UPDATE admin SET password_hash = ? WHERE id = ?", 
+                                                  (password_hash, row[0]))
+                
+                # 如果没有password列，添加password列（允许NULL值）
+                if 'password' not in columns:
+                    self.cursor.execute("ALTER TABLE admin ADD COLUMN password TEXT")
+            
+            # 检查是否已有管理员密码记录，如果没有则初始化
+            self.cursor.execute("SELECT COUNT(*) FROM admin")
+            count = self.cursor.fetchone()[0]
+            if count == 0:
+                # 初始化管理员密码为 'admin123'，并进行哈希加密
+                password_hash = hashlib.sha256('admin123'.encode()).hexdigest()
+                self.cursor.execute("INSERT INTO admin (password_hash) VALUES (?)", (password_hash,))
+            
+            # 创建呼号历史表，包含功率字段
+            self.cursor.execute('''
+            CREATE TABLE IF NOT EXISTS call_signs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                call_sign TEXT UNIQUE NOT NULL,
+                qth TEXT,
+                equipment TEXT,
+                power TEXT,  -- 功率字段
+                access_method TEXT,
+                main_control TEXT,  -- 主控呼号字段
+                station_network TEXT,  -- 台网字段
+                last_updated TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            ''')
+            
+            # 如果表已存在，添加功率字段（兼容旧版本）
+            try:
+                self.cursor.execute("ALTER TABLE call_signs ADD COLUMN power TEXT")
+            except sqlite3.OperationalError:
+                pass  # 字段已存在
+            
+            # 如果表已存在，添加主控字段（兼容旧版本）
+            try:
+                self.cursor.execute("ALTER TABLE call_signs ADD COLUMN main_control TEXT")
+            except sqlite3.OperationalError:
+                pass  # 字段已存在
+            
+            # 如果表已存在，添加台网字段（兼容旧版本）
+            try:
+                self.cursor.execute("ALTER TABLE call_signs ADD COLUMN station_network TEXT")
+            except sqlite3.OperationalError:
+                pass  # 字段已存在
+            
+            # 创建点名记录表，包含功率字段
+            self.cursor.execute('''
+            CREATE TABLE IF NOT EXISTS roll_call_records (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                rank INTEGER NOT NULL,
+                call_sign TEXT NOT NULL,
+                qth TEXT,
+                equipment TEXT,
+                power TEXT,  -- 功率字段
+                access_method TEXT,
+                confirm_time TIMESTAMP NOT NULL
+            )
+            ''')
+            
+            # 如果表已存在，添加功率字段（兼容旧版本）
+            try:
+                self.cursor.execute("ALTER TABLE roll_call_records ADD COLUMN power TEXT")
+            except sqlite3.OperationalError:
+                pass  # 字段已存在
+            
+            # 创建呼号库表
+            self.cursor.execute('''
+            CREATE TABLE IF NOT EXISTS call_sign_library (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                call_sign TEXT UNIQUE NOT NULL,
+                qth TEXT,
+                equipment TEXT,
+                power TEXT,
+                antenna TEXT
+            )
+            ''')
+            
+            # 如果表已存在，添加天馈参数字段（兼容旧版本）
+            try:
+                self.cursor.execute("ALTER TABLE call_sign_library ADD COLUMN antenna TEXT")
+            except sqlite3.OperationalError:
+                pass  # 字段已存在
+            
+            # 如果表已存在，为call_signs表添加天馈参数字段
+            try:
+                self.cursor.execute("ALTER TABLE call_signs ADD COLUMN antenna TEXT")
+            except sqlite3.OperationalError:
+                pass  # 字段已存在
+            
+            # 如果表已存在，为roll_call_records表添加天馈参数字段
+            try:
+                self.cursor.execute("ALTER TABLE roll_call_records ADD COLUMN antenna TEXT")
+            except sqlite3.OperationalError:
+                pass  # 字段已存在
+            
+            self.conn.commit()
+        except sqlite3.Error as e:
+            messagebox.showerror("数据库错误", f"初始化数据库失败: {str(e)}")
+    
+    def create_input_frame(self):
+        input_frame = ttk.LabelFrame(self.main_frame, text="输入信息", padding="10")
+        input_frame.pack(fill=tk.X, pady=5)
+        
+        # 将input_frame保存为类属性
+        self.input_frame = input_frame
+        
+        # 调整网格布局配置 - 所有列都不自动扩展
+        input_frame.columnconfigure(1, weight=0)
+        input_frame.columnconfigure(3, weight=0)
+        input_frame.columnconfigure(5, weight=0)
+        input_frame.columnconfigure(7, weight=0)
+        input_frame.columnconfigure(9, weight=0)
+        input_frame.columnconfigure(11, weight=0)
+        input_frame.columnconfigure(13, weight=0)
+        
+
+        
+
+
+        # 呼号
+        ttk.Label(input_frame, text="呼号:").grid(row=1, column=0, padx=0, pady=2, sticky=tk.W)
+        self.call_sign_var = tk.StringVar()
+        self.call_sign_entry = ttk.Entry(input_frame, textvariable=self.call_sign_var, width=7)
+        self.call_sign_entry.grid(row=1, column=1, padx=0, pady=2, sticky=tk.W)
+        
+        # 绑定呼号输入事件
+        self.call_sign_var.trace_add("write", self.on_call_sign_change)
+        
+        # QTH - 城市选择功能
+        qth_label_frame = ttk.Frame(input_frame)
+        qth_label_frame.grid(row=1, column=2, padx=0, pady=2, sticky=tk.W)
+        
+        ttk.Label(qth_label_frame, text="QTH:").grid(row=0, column=0, padx=0, pady=0, sticky=tk.W)
+        
+        # 省份显示框（放在QTH标签后面）
+        self.province_var = tk.StringVar()
+        self.province_entry = ttk.Entry(qth_label_frame, textvariable=self.province_var, width=8, state='readonly')
+        self.province_entry.grid(row=0, column=1, padx=(5, 0), pady=0, sticky=tk.W)
+        
+        # QTH输入框
+        qth_frame = ttk.Frame(input_frame)
+        qth_frame.grid(row=1, column=3, padx=0, pady=2, sticky=tk.W)
+        qth_frame.columnconfigure(0, weight=0)
+        qth_frame.columnconfigure(1, weight=0)
+        
+        self.qth_var = tk.StringVar()
+        self.qth_entry = ttk.Entry(qth_frame, textvariable=self.qth_var, width=25)
+        self.qth_entry.grid(row=0, column=0, sticky=tk.W)
+        
+        # 城市选择按钮
+        self.city_select_btn = ttk.Button(qth_frame, text="选择城市", command=self.select_city)
+        self.city_select_btn.grid(row=0, column=1, padx=2)
+        
+        # 绑定QTH输入事件
+        self.qth_var.trace_add("write", self.on_qth_change)
+        
+        # 设备
+        ttk.Label(input_frame, text="设备:").grid(row=1, column=6, padx=0, pady=2, sticky=tk.W)
+        equipment_frame = ttk.Frame(input_frame)
+        equipment_frame.grid(row=1, column=7, padx=0, pady=2, sticky=tk.W)
+        equipment_frame.columnconfigure(0, weight=0)
+        
+        self.equipment_var = tk.StringVar()
+        self.equipment_entry = ttk.Entry(equipment_frame, textvariable=self.equipment_var, width=15)
+        self.equipment_entry.grid(row=0, column=0, sticky=tk.W)
+        
+        # 对讲机选择按钮
+        self.walkie_talkie_btn = ttk.Button(equipment_frame, text="选择对讲机", command=self.select_walkie_talkie)
+        self.walkie_talkie_btn.grid(row=0, column=1, padx=2)
+        
+        # 绑定设备输入事件
+        self.equipment_var.trace_add("write", self.on_equipment_change)
+        
+        # 功率输入框 - 移到设备后面
+        ttk.Label(input_frame, text="功率 (W):").grid(row=1, column=8, padx=5, pady=2, sticky=tk.W)
+        self.power_var = tk.StringVar()
+        self.power_entry = ttk.Entry(input_frame, textvariable=self.power_var, width=5)
+        self.power_entry.grid(row=1, column=9, padx=0, pady=2, sticky=tk.W)
+        
+        # 接入方式（输入框，支持数字转换，不显示提示文本）
+        ttk.Label(input_frame, text="接入方式:").grid(row=1, column=10, padx=5, pady=2, sticky=tk.W)
+        self.access_method_var = tk.StringVar()
+        self.access_method_entry = ttk.Entry(
+            input_frame, 
+            textvariable=self.access_method_var,
+            width=10
+        )
+        self.access_method_entry.grid(row=1, column=11, padx=0, pady=2, sticky=tk.W)
+        
+        # 天馈参数输入框
+        ttk.Label(input_frame, text="天馈参数:").grid(row=1, column=12, padx=5, pady=2, sticky=tk.W)
+        self.antenna_var = tk.StringVar()
+        self.antenna_entry = ttk.Entry(input_frame, textvariable=self.antenna_var, width=15)
+        self.antenna_entry.grid(row=1, column=13, padx=5, pady=2, sticky=tk.W)
+        
+        # 绑定接入方式输入事件（用于数字转换）
+        self.access_method_var.trace_add("write", self.on_access_method_change)
+        
+        # 绑定回车键导航和确认
+        self.call_sign_entry.bind('<Return>', lambda event: self.qth_entry.focus())
+        self.qth_entry.bind('<Return>', lambda event: self.equipment_entry.focus())
+        self.equipment_entry.bind('<Return>', lambda event: self.power_entry.focus())
+        self.power_entry.bind('<Return>', lambda event: self.access_method_entry.focus())
+        self.access_method_entry.bind('<Return>', lambda event: [self.antenna_entry.focus(), self.add_record()])
+        
+        # 在输入信息窗口下方添加接入方式列表
+        ttk.Separator(input_frame, orient='horizontal').grid(row=2, column=0, columnspan=12, sticky='ew', pady=5)
+        
+        self.access_method_label = ttk.Label(
+            input_frame, 
+            text="接入方式列表: " + ("4-软件接入, 5-模拟中继, 6-模拟直频, 7-短波CW, 8-短波SSB, 9-短波FM" if hasattr(self, 'network_type_var') and self.network_type_var.get() == "模拟台网" else "1-数字中继接入, 2-热点盒子接入, 3-ROIP直通, 4-软件接入"), 
+            font=("SimHei", 9),
+            foreground="#555555"
+        )
+        self.access_method_label.grid(row=3, column=0, columnspan=14, padx=5, pady=5)
+        
+    def create_display_frame(self):
+        display_frame = ttk.LabelFrame(self.main_frame, text="记录列表", padding="10")
+        display_frame.pack(fill=tk.BOTH, expand=True, pady=5)
+        
+        # 创建表格，移除时隙列
+        columns = ("名次", "呼号", "QTH", "设备", "接入方式")
+        self.tree = ttk.Treeview(display_frame, columns=columns, show="headings")
+        
+        # 设置列宽和标题
+        column_widths = [60, 120, 150, 180, 120]
+        for i, col in enumerate(columns):
+            self.tree.heading(col, text=col)
+            self.tree.column(col, width=column_widths[i], anchor=tk.CENTER)
+        
+        # 添加滚动条
+        scrollbar_y = ttk.Scrollbar(display_frame, orient=tk.VERTICAL, command=self.tree.yview)
+        scrollbar_x = ttk.Scrollbar(display_frame, orient=tk.HORIZONTAL, command=self.tree.xview)
+        self.tree.configure(yscroll=scrollbar_y.set, xscroll=scrollbar_x.set)
+        
+        # 布局
+        self.tree.grid(row=0, column=0, sticky=tk.NSEW)
+        scrollbar_y.grid(row=0, column=1, sticky=tk.NS)
+        scrollbar_x.grid(row=1, column=0, sticky=tk.EW)
+        
+        display_frame.rowconfigure(0, weight=1)
+        display_frame.columnconfigure(0, weight=1)
+        
+        # 绑定表格选择事件
+        self.tree.bind("<<TreeviewSelect>>", self.on_tree_select)
+        
+        # 为时间列应用放大字体
+        self.tree.tag_configure('time_tag', font= ("SimHei", 12, "bold"))
+        
+    def create_button_frame(self):
+        button_frame = ttk.Frame(self.main_frame, padding="10")
+        button_frame.pack(fill=tk.X, pady=5)
+        
+        # 添加按钮
+        self.add_button = ttk.Button(button_frame, text="添加记录", command=self.add_record)
+        self.add_button.pack(side=tk.LEFT, padx=5)
+        
+        # 删除选中按钮
+        self.delete_button = ttk.Button(button_frame, text="删除选中", command=self.delete_selected)
+        self.delete_button.pack(side=tk.LEFT, padx=5)
+        
+        # 生成表单按钮
+        self.export_button = ttk.Button(button_frame, text="生成表单", command=self.export_records)
+        self.export_button.pack(side=tk.LEFT, padx=5)
+        
+        # 历史记录管理按钮
+        self.history_button = ttk.Button(button_frame, text="历史记录管理", command=self.show_history)
+        self.history_button.pack(side=tk.LEFT, padx=5)
+        
+        # 历史点名查询按钮
+        self.search_button = ttk.Button(button_frame, text="历史点名查询", command=self.search_roll_call_records)
+        self.search_button.pack(side=tk.LEFT, padx=5)
+        
+        # 清空历史按钮
+        self.clear_history_button = ttk.Button(button_frame, text="清空历史", command=self.clear_history)
+        self.clear_history_button.pack(side=tk.LEFT, padx=5)
+        
+        # 修改管理员密码按钮 - 默认隐藏，通过点击6次版权信息显示
+        self.change_password_button = ttk.Button(button_frame, text="修改管理员密码", command=self.change_admin_password)
+        # 初始化时不显示
+        # self.change_password_button.pack(side=tk.LEFT, padx=5)
+        
+        # 结束按钮
+        self.exit_button = ttk.Button(button_frame, text="结束", command=self.on_exit)
+        self.exit_button.pack(side=tk.RIGHT, padx=5)
+    
+    def on_copyright_click(self, event):
+        """处理版权信息点击事件"""
+        self.copyright_click_count += 1
+        
+        # 点击6次时切换修改管理员密码按钮的可见性
+        if self.copyright_click_count == 6:
+            try:
+                # 检查按钮是否已显示，使用try-except捕获可能的异常
+                is_packed = self.change_password_button.pack_info()
+                
+                if is_packed:
+                    # 按钮已显示，隐藏它
+                    self.change_password_button.pack_forget()
+                else:
+                    # 按钮未显示，显示它
+                    self.change_password_button.pack(side=tk.LEFT, padx=5)
+            except tk.TclError:
+                # 捕获TclError异常，表示按钮未被pack
+                # 按钮未显示，显示它
+                self.change_password_button.pack(side=tk.LEFT, padx=5)
+                
+            # 重置计数器
+            self.copyright_click_count = 0
+    
+    def change_admin_password(self):
+        """修改管理员密码"""
+        # 确保可以访问tk模块
+        import tkinter as tk
+        from tkinter import ttk, messagebox
+        import sqlite3
+        
+        # 创建修改密码对话框
+        password_window = tk.Toplevel(self.root)
+        password_window.title("修改管理员密码")
+        password_window.geometry("400x300")
+        password_window.transient(self.root)
+        password_window.grab_set()
+        
+        # 创建输入框架
+        input_frame = ttk.Frame(password_window, padding="20")
+        input_frame.pack(fill=tk.BOTH, expand=True)
+        
+        # 旧密码输入
+        ttk.Label(input_frame, text="当前密码:", font=("SimHei", 10)).grid(row=0, column=0, padx=10, pady=15, sticky=tk.E)
+        old_password_var = tk.StringVar()
+        old_password_entry = ttk.Entry(input_frame, textvariable=old_password_var, show="*", width=20)
+        old_password_entry.grid(row=0, column=1, padx=10, pady=15, sticky=tk.W)
+        
+        # 新密码输入
+        ttk.Label(input_frame, text="新密码:", font=("SimHei", 10)).grid(row=1, column=0, padx=10, pady=15, sticky=tk.E)
+        new_password_var = tk.StringVar()
+        new_password_entry = ttk.Entry(input_frame, textvariable=new_password_var, show="*", width=20)
+        new_password_entry.grid(row=1, column=1, padx=10, pady=15, sticky=tk.W)
+        
+        # 确认新密码输入
+        ttk.Label(input_frame, text="确认新密码:", font=("SimHei", 10)).grid(row=2, column=0, padx=10, pady=15, sticky=tk.E)
+        confirm_password_var = tk.StringVar()
+        confirm_password_entry = ttk.Entry(input_frame, textvariable=confirm_password_var, show="*", width=20)
+        confirm_password_entry.grid(row=2, column=1, padx=10, pady=15, sticky=tk.W)
+        
+        # 处理密码修改
+        def handle_change_password():
+            old_password = old_password_var.get()
+            new_password = new_password_var.get()
+            confirm_password = confirm_password_var.get()
+            
+            # 验证输入
+            if not old_password or not new_password or not confirm_password:
+                messagebox.showerror("输入错误", "所有密码字段都不能为空！")
+                return
+            
+            if new_password != confirm_password:
+                messagebox.showerror("输入错误", "两次输入的新密码不一致！")
+                return
+            
+            # 验证旧密码
+            try:
+                # 首先尝试获取password_hash列
+                try:
+                    self.cursor.execute("SELECT password_hash FROM admin ORDER BY id DESC LIMIT 1")
+                    result = self.cursor.fetchone()
+                    if result and result[0]:
+                        # 计算输入旧密码的哈希值并与数据库中的进行比较
+                        old_password_hash = hashlib.sha256(old_password.encode()).hexdigest()
+                        if old_password_hash != result[0]:
+                            messagebox.showerror("密码错误", "当前密码不正确！")
+                            return
+                    else:
+                        # 如果password_hash为空或不存在，尝试使用password列（向后兼容）
+                        self.cursor.execute("SELECT password FROM admin ORDER BY id DESC LIMIT 1")
+                        result = self.cursor.fetchone()
+                        if not result or old_password != result[0]:
+                            messagebox.showerror("密码错误", "当前密码不正确！")
+                            return
+                except sqlite3.OperationalError:
+                    # 如果password_hash列不存在，尝试使用password列（向后兼容）
+                    self.cursor.execute("SELECT password FROM admin ORDER BY id DESC LIMIT 1")
+                    result = self.cursor.fetchone()
+                    if not result or old_password != result[0]:
+                        messagebox.showerror("密码错误", "当前密码不正确！")
+                        return
+            except sqlite3.Error as e:
+                messagebox.showerror("数据库错误", f"验证密码失败: {str(e)}")
+                return
+            
+            # 更新密码（存储哈希值）
+            try:
+                new_password_hash = hashlib.sha256(new_password.encode()).hexdigest()
+                
+                # 先检查表结构，了解哪些列可用
+                self.cursor.execute("PRAGMA table_info(admin)")
+                columns = [column[1] for column in self.cursor.fetchall()]
+                
+                # 优先使用更新现有记录的方式
+                try:
+                    # 检查是否有现有记录
+                    self.cursor.execute("SELECT COUNT(*) FROM admin")
+                    count = self.cursor.fetchone()[0]
+                    
+                    if count > 0:
+                        # 有现有记录，直接更新
+                        update_columns = []
+                        update_params = []
+                        
+                        # 总是尝试更新password_hash列
+                        if 'password_hash' in columns:
+                            update_columns.append("password_hash = ?")
+                            update_params.append(new_password_hash)
+                        
+                        # 如果存在password列，不设置为NULL，避免可能的NOT NULL约束问题
+                        # 而是直接跳过，不更新该列
+                        
+                        if update_columns:
+                            update_sql = f"UPDATE admin SET {', '.join(update_columns)} WHERE id = (SELECT MAX(id) FROM admin)"
+                            self.cursor.execute(update_sql, update_params)
+                        else:
+                            # 如果没有可用的列，尝试插入新记录
+                            raise Exception("No suitable columns available for update")
+                    else:
+                        # 没有现有记录，插入新记录
+                        # 根据可用列决定插入哪些值
+                        if 'password_hash' in columns:
+                            # 只插入password_hash列，避免password列的NOT NULL约束问题
+                            self.cursor.execute("INSERT INTO admin (password_hash) VALUES (?)", (new_password_hash,))
+                        elif 'password' in columns:
+                            # 如果只有password列（向后兼容）
+                            self.cursor.execute("INSERT INTO admin (password) VALUES (?)", (new_password,))
+                        else:
+                            # 如果没有合适的列，创建一条默认记录
+                            self.cursor.execute("INSERT INTO admin DEFAULT VALUES")
+                            last_id = self.cursor.lastrowid
+                            
+                            # 然后尝试添加password_hash列并更新
+                            if 'password_hash' not in columns:
+                                try:
+                                    self.cursor.execute("ALTER TABLE admin ADD COLUMN password_hash TEXT")
+                                except:
+                                    pass  # 忽略列已存在的错误
+                            
+                            # 再次尝试更新
+                            self.cursor.execute("UPDATE admin SET password_hash = ? WHERE id = ?", (new_password_hash, last_id))
+                except Exception as inner_e:
+                    # 作为最后的后备方案，使用简单的插入方式
+                    # 检查是否可以直接插入仅包含password_hash的记录
+                    try:
+                        self.cursor.execute("INSERT INTO admin (password_hash) VALUES (?)", (new_password_hash,))
+                    except:
+                        # 如果仍然失败，尝试插入空记录然后更新
+                        self.cursor.execute("INSERT INTO admin DEFAULT VALUES")
+                        last_id = self.cursor.lastrowid
+                        
+                        # 使用COALESCE避免NULL冲突
+                        update_sql = """
+                        UPDATE admin SET 
+                            password_hash = ?
+                        WHERE id = ?
+                        """
+                        self.cursor.execute(update_sql, (new_password_hash, last_id))
+                
+                self.conn.commit()
+                messagebox.showinfo("成功", "管理员密码修改成功！")
+                password_window.destroy()
+            except sqlite3.Error as e:
+                messagebox.showerror("数据库错误", f"更新密码失败: {str(e)}")
+        
+        # 创建按钮框架
+        button_frame = ttk.Frame(password_window, padding="10")
+        button_frame.pack(fill=tk.X)
+        
+        # 确认按钮
+        confirm_button = ttk.Button(button_frame, text="确认修改", command=handle_change_password)
+        confirm_button.pack(side=tk.LEFT, padx=5, pady=5)
+        
+        # 取消按钮
+        cancel_button = ttk.Button(button_frame, text="取消", command=password_window.destroy)
+        cancel_button.pack(side=tk.LEFT, padx=5, pady=5)
+        
+    def create_digital_network_frame(self):
+        """创建抓取盒子功能区域"""
+        # 创建数字台网框架
+        self.digital_network_frame = ttk.LabelFrame(self.main_frame, text="抓取盒子", padding="5")
+        
+        # 初始化时不显示抓取盒子，由network_type_var的变化来控制显示/隐藏
+        # self.digital_network_frame.pack(fill=tk.X, pady=5)
+        
+        # 手动触发一次台网类型变化事件，确保根据当前选择正确显示/隐藏抓取盒子
+        self.on_network_type_change()
+        
+        # 创建pi-star测试工具实例 - 初始化为None，稍后在连接测试时创建
+        self.pistar_tester = None
+        
+        # 创建输入框架
+        input_frame = ttk.Frame(self.digital_network_frame)
+        input_frame.pack(fill=tk.X, pady=5)
+        
+        # 移除自适应列宽配置，使用固定宽度布局
+        
+        # 添加5个水平排列的空白备选框
+        self.alternative_entries = []
+        # 将备选框移到盒子地址前面
+        ttk.Label(input_frame, text="备选框:").grid(row=0, column=0, sticky=tk.W, pady=2, padx=3)
+        for i in range(5):
+            entry = ttk.Entry(input_frame, width=10)
+            entry.grid(row=0, column=i+1, padx=(0, 0), pady=2, sticky=tk.W)
+            # 添加点击事件绑定，点击备选框时将呼号填充到主呼号输入框
+            entry.bind('<Button-1>', lambda event, idx=i: self.on_alternative_entry_click(idx))
+            self.alternative_entries.append(entry)
+        
+        # IP地址/主机名输入
+        ttk.Label(input_frame, text="盒子地址:").grid(row=0, column=7, padx=3, pady=2, sticky=tk.W)
+        self.pistar_host_var = tk.StringVar(value="0.0.0.0")
+        self.pistar_host_entry = ttk.Entry(input_frame, textvariable=self.pistar_host_var, width=20)
+        self.pistar_host_entry.grid(row=0, column=8, padx=3, pady=2, sticky=tk.W)
+        
+        # 创建用户名和密码的高级选项框架（默认隐藏）
+        self.advanced_options_frame = ttk.Frame(input_frame)
+        self.advanced_options_frame.grid(row=1, column=0, columnspan=14, padx=5, pady=5, sticky=tk.W)
+        
+        # 用户名输入 - 在高级选项框架中
+        ttk.Label(self.advanced_options_frame, text="用户名:").grid(row=0, column=0, padx=5, pady=5, sticky=tk.W)
+        self.pistar_username_var = tk.StringVar(value="pi-star")
+        self.pistar_username_entry = ttk.Entry(self.advanced_options_frame, textvariable=self.pistar_username_var, width=15)
+        self.pistar_username_entry.grid(row=0, column=1, padx=5, pady=5, sticky=tk.W)
+        
+        # 密码输入 - 在高级选项框架中
+        ttk.Label(self.advanced_options_frame, text="密码:").grid(row=0, column=2, padx=5, pady=5, sticky=tk.W)
+        self.pistar_password_var = tk.StringVar(value="raspberry")
+        self.pistar_password_entry = ttk.Entry(self.advanced_options_frame, textvariable=self.pistar_password_var, show="*", width=15)
+        self.pistar_password_entry.grid(row=0, column=3, padx=5, pady=5, sticky=tk.W)
+        
+        # 初始隐藏高级选项
+        self.advanced_options_frame.grid_remove()
+        
+        # 用于显示高级选项的按钮
+        self.show_advanced_button = ttk.Button(input_frame, text="显示高级选项", command=self.toggle_advanced_options)
+        self.show_advanced_button.grid(row=0, column=9, padx=3, pady=2, sticky=tk.W)
+        # 默认隐藏高级选项按钮
+        self.show_advanced_button.grid_remove()
+        
+        # 在输入框架中添加所有按钮，使其与主机地址在同一行显示
+        # 连接/断开按钮（根据连接状态自动切换）
+        self.connection_button = ttk.Button(input_frame, text="连接", command=self.pistar_toggle_connection)
+        self.connection_button.grid(row=0, column=10, padx=3, pady=2, sticky=tk.W)
+
+        # 时隙选择单选框
+        self.timeslot_var = tk.IntVar(value=1)  # 默认选择时隙1
+        ttk.Radiobutton(input_frame, text="时隙1", variable=self.timeslot_var, value=1).grid(row=0, column=11, padx=(3, 0), pady=1, sticky=tk.W)
+        ttk.Radiobutton(input_frame, text="时隙2", variable=self.timeslot_var, value=2).grid(row=0, column=11, padx=(60, 3), pady=1, sticky=tk.W)
+
+        # 抓取呼号按钮
+        self.pistar_test_button = ttk.Button(input_frame, text="抓取呼号", command=self.pistar_run_test, state='disabled')
+        self.pistar_test_button.grid(row=0, column=12, padx=3, pady=2, sticky=tk.W)
+        
+        # 创建日志区域框架
+        self.log_frame = ttk.LabelFrame(self.digital_network_frame, text="测试日志")
+        self.log_frame.pack(fill=tk.BOTH, expand=True, pady=5)
+        # 默认隐藏日志区域
+        self.log_frame.pack_forget()
+        
+        # 创建文本框用于显示日志
+        self.pistar_log_text = tk.Text(self.log_frame, height=8, width=80, font= ("SimHei", 9))
+        self.pistar_log_text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=5, pady=5)
+        
+        # 添加滚动条
+        log_scrollbar = ttk.Scrollbar(self.log_frame, command=self.pistar_log_text.yview)
+        log_scrollbar.pack(side=tk.RIGHT, fill=tk.Y, pady=5)
+        self.pistar_log_text.config(yscrollcommand=log_scrollbar.set)
+        
+        # 通话记录列表框架
+        self.records_frame = ttk.LabelFrame(self.digital_network_frame, text="通话记录")
+        self.records_frame.pack(fill=tk.BOTH, expand=True, pady=5)
+        # 默认隐藏通话记录区域
+        self.records_frame.pack_forget()
+        
+        # 创建表格显示通话记录
+        columns = ("时间", "呼号", "时隙", "误码率")
+        self.call_records_tree = ttk.Treeview(self.records_frame, columns=columns, show="headings")
+
+        # 设置列宽和标题
+        column_widths = [120, 100, 60, 80]
+        for i, col in enumerate(columns):
+            self.call_records_tree.heading(col, text=col)
+            self.call_records_tree.column(col, width=column_widths[i], anchor=tk.CENTER)
+
+        # 添加滚动条
+        records_scrollbar_y = ttk.Scrollbar(self.records_frame, orient=tk.VERTICAL, command=self.call_records_tree.yview)
+        records_scrollbar_x = ttk.Scrollbar(self.records_frame, orient=tk.HORIZONTAL, command=self.call_records_tree.xview)
+        self.call_records_tree.configure(yscroll=records_scrollbar_y.set, xscroll=records_scrollbar_x.set)
+
+        # 布局
+        self.call_records_tree.grid(row=0, column=0, sticky=tk.NSEW)
+        records_scrollbar_y.grid(row=0, column=1, sticky=tk.NS)
+        records_scrollbar_x.grid(row=1, column=0, sticky=tk.EW)
+
+        self.records_frame.rowconfigure(0, weight=1)
+        self.records_frame.columnconfigure(0, weight=1)
+        
+    def toggle_advanced_options(self):
+        """切换高级选项的显示状态"""
+        if self.advanced_options_frame.winfo_manager() == 'grid':
+            self.advanced_options_frame.grid_remove()
+            self.show_advanced_button.config(text="显示高级选项")
+        else:
+            self.advanced_options_frame.grid()
+            self.show_advanced_button.config(text="隐藏高级选项")
+        
+    def pistar_log_message(self, message):
+        """在界面上显示日志消息"""
+        # 在主线程中更新UI
+        self.root.after(0, lambda: self._pistar_log_message_async(message))
+        
+    def _pistar_log_message_async(self, message):
+        """异步更新日志UI（但不显示日志窗口）"""
+        # 仅记录日志到文本控件，但不显示日志窗口
+        self.pistar_log_text.insert(tk.END, message + "\n")
+        self.pistar_log_text.see(tk.END)
+        
+    # 原始的pistar_connect_test方法已被重命名为_pistar_connect并集成到pistar_toggle_connection中
+        
+    def _pistar_connect_result(self, success, error_message=None):
+        """处理连接测试结果"""
+        if success:
+            messagebox.showinfo("成功", "盒子连接测试成功")
+            # 更新按钮状态
+            self.connection_button.config(text="断开", state='normal')
+            self.pistar_test_button.config(state='normal')
+        else:
+            error_text = "盒子连接测试失败"
+            if error_message:
+                error_text += f": {error_message}"
+            messagebox.showerror("错误", error_text)
+            # 重置测试器
+            self.pistar_tester = None
+            # 重新启用连接按钮
+            self.connection_button.config(text="连接", state='normal')
+            # 如果是验证错误，自动显示高级选项按钮和框架
+            if error_message and ("认证" in error_message or "登录" in error_message or "password" in error_message.lower() or "username" in error_message.lower()):
+                # 显示高级选项按钮
+                self.show_advanced_button.grid()
+                # 显示高级选项框架
+                if self.advanced_options_frame.winfo_manager() != 'grid':
+                    self.toggle_advanced_options()
+        
+    def pistar_toggle_connection(self):
+        """切换连接状态 - 连接或断开连接"""
+        # 判断当前连接状态
+        if self.pistar_tester is None:
+            # 当前未连接，执行连接操作
+            self._pistar_connect()
+        else:
+            # 当前已连接，执行断开操作
+            self._pistar_disconnect()
+            
+    def _pistar_connect(self):
+        """执行连接操作"""
+        host = self.pistar_host_var.get().strip()
+        username = self.pistar_username_var.get().strip()
+        password = self.pistar_password_var.get().strip()
+        
+        if not host:
+            messagebox.showerror("错误", "请输入盒子地址")
+            return
+        
+        # 更新测试器配置
+        self.pistar_tester = pi_star_http_test.PiStarHttpTester(host, username, password)
+        self.pistar_tester.set_log_callback(self.pistar_log_message)
+        # 设置时隙选择
+        if hasattr(self, 'timeslot_var'):
+            self.pistar_tester.timeslot_var = self.timeslot_var
+        
+        # 更新按钮文本
+        self.connection_button.config(text="连接中...", state='disabled')
+        
+        # 在新线程中执行连接测试
+        def connect_task():
+            try:
+                result = self.pistar_tester.test_connection()
+                self.root.after(0, lambda: self._pistar_connect_result(result))
+            except Exception as e:
+                self.root.after(0, lambda: self._pistar_connect_result(False, str(e)))
+        
+        # 启动连接线程
+        threading.Thread(target=connect_task, daemon=True).start()
+        
+    def _pistar_disconnect(self):
+        """断开连接"""
+        # 重置测试器
+        self.pistar_tester = None
+        
+        # 更新UI状态
+        self.connection_button.config(text="连接", state='normal')
+        self.pistar_test_button.config(state='disabled')
+        
+        # 清空通话记录
+        for item in self.call_records_tree.get_children():
+            self.call_records_tree.delete(item)
+        
+        messagebox.showinfo("信息", "已断开与盒子的连接")
+        
+    def pistar_run_test(self):
+        """运行单次测试"""
+        # 禁用按钮防止重复点击
+        self.pistar_test_button.config(state='disabled')
+        
+        # 在新线程中执行测试
+        def test_task():
+            try:
+                # 执行登录
+                login_success = self.pistar_tester.login()
+                if not login_success:
+                    self.root.after(0, lambda: messagebox.showerror("错误", "登录失败"))
+                    # 自动显示高级选项以便用户修改用户名和密码
+                    self.root.after(0, lambda: self.show_advanced_button.grid())
+                    self.root.after(0, lambda: self.toggle_advanced_options() if self.advanced_options_frame.winfo_manager() != 'grid' else None)
+                    return
+                
+                # 获取状态信息
+                status_info = self.pistar_tester.get_status_info()
+                print(f"pistar_run_test: 获取到status_info: {status_info is not None}")
+                if status_info:
+                    print(f"pistar_run_test: status_info中的通话记录: {'call_records' in status_info and len(status_info['call_records']) or 0}条")
+                    # 更新通话记录
+                    self.root.after(0, lambda: self._update_call_records(status_info))
+            except Exception as e:
+                self.root.after(0, lambda: messagebox.showerror("错误", f"测试失败: {str(e)}"))
+            finally:
+                # 重新启用按钮
+                self.root.after(0, lambda: self.pistar_test_button.config(state='normal'))
+        
+        # 启动测试线程
+        threading.Thread(target=test_task, daemon=True).start()
+        
+    def on_alternative_entry_click(self, index):
+        """当点击备选框时，将呼号填充到主呼号输入框"""
+        if 0 <= index < len(self.alternative_entries):
+            call_sign = self.alternative_entries[index].get().strip()
+            if call_sign:
+                self.call_sign_var.set(call_sign)
+                # 聚焦到主呼号输入框
+                if hasattr(self, 'call_sign_entry'):
+                    self.call_sign_entry.focus()
+                    # 选中输入框中的文本，方便用户修改
+                    self.call_sign_entry.selection_range(0, tk.END)
+
+    def _update_call_records(self, status_info):
+        """更新通话记录表格（但不显示通话记录窗口）"""
+        try:
+            # 清空现有记录
+            for item in self.call_records_tree.get_children():
+                self.call_records_tree.delete(item)
+
+            # 添加新记录
+            call_signs_with_time = []
+            if 'call_records' in status_info and status_info['call_records']:
+                print(f"通话记录数量: {len(status_info['call_records'])} ")
+                
+                # 获取当前时间和半分钟前的时间
+                current_time = datetime.now()
+                thirty_seconds_ago = current_time - timedelta(seconds=30)
+                print(f"当前时间: {current_time}, 半分钟前时间: {thirty_seconds_ago}")
+                
+                # 解析时间字符串的函数
+                def parse_time_str(time_str):
+                    try:
+                        # 处理格式如 "HH:MM:SS Oct 2nd" 的时间
+                        if ' ' in time_str and any(month in time_str for month in ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']):
+                            parts = time_str.split()
+                            time_part = parts[0]  # HH:MM:SS
+                            month_part = parts[1]  # Oct
+                            day_part = parts[2]    # 2nd, 3rd, etc.
+                            
+                            # 解析日（去掉序数词后缀）
+                            day = int(re.search(r'\d+', day_part).group())
+                            
+                            # 解析月
+                            month_map = {'Jan': 1, 'Feb': 2, 'Mar': 3, 'Apr': 4, 'May': 5, 'Jun': 6,
+                                         'Jul': 7, 'Aug': 8, 'Sep': 9, 'Oct': 10, 'Nov': 11, 'Dec': 12}
+                            month = month_map[month_part]
+                            
+                            # 解析时间
+                            hour, minute, second = map(int, time_part.split(':'))
+                            
+                            # 使用当前年份
+                            return datetime(current_time.year, month, day, hour, minute, second)
+                        # 处理其他可能的格式
+                        elif ':' in time_str:
+                            time_parts = time_str.split(':')
+                            if len(time_parts) == 3:
+                                hour, minute, second = map(int, time_parts)
+                                return datetime(current_time.year, current_time.month, current_time.day, hour, minute, second)
+                            elif len(time_parts) == 2:
+                                hour, minute = map(int, time_parts)
+                                return datetime(current_time.year, current_time.month, current_time.day, hour, minute, 0)
+                    except Exception as e:
+                        print(f"解析时间字符串 '{time_str}' 出错: {str(e)}")
+                    return None
+                
+                # 存储所有通话记录，并标记哪些是RF来源的
+                all_records = []
+                rf_records = []
+                recent_net_records = []
+                
+                for record in status_info['call_records']:
+                    # 提取所需信息
+                    time_str = record.get('time', '')
+                    call_sign = record.get('call_sign', '')
+                    slot = record.get('slot', '')
+                    ber = record.get('ber', '')
+                    source = record.get('source', '').lower()  # 获取来源并转为小写便于比较
+                    
+                    # 解析时间
+                    record_time = parse_time_str(time_str)
+                    
+                    print(f"记录: 呼号={call_sign}, 时隙={slot}, 时间={time_str}, 来源={source}, 解析后时间={record_time}")
+
+                    # 添加到表格
+                    self.call_records_tree.insert('', tk.END, values=(time_str, call_sign, slot, ber))
+                    
+                    # 存储记录信息
+                    all_records.append((time_str, call_sign, source))
+                    
+                    # 收集所有RF来源的记录
+                    if source == 'rf' and call_sign:
+                        rf_records.append((time_str, call_sign))
+                        print(f"找到RF来源记录: {call_sign} (时间: {time_str})")
+                    
+                    # 收集半分钟内的net呼叫
+                    if source == 'net' and call_sign and record_time and record_time >= thirty_seconds_ago:
+                        print(f"收集半分钟内的net呼叫: {call_sign} (时间: {time_str}, 解析后时间: {record_time})")
+                        recent_net_records.append((record_time, call_sign))
+                
+                # 如果有半分钟内的net呼叫
+                if recent_net_records:
+                    # 按时间倒序排序（最新的在前）
+                    recent_net_records.sort(reverse=True, key=lambda x: x[0])
+                    
+                    # 提取呼号
+                    call_signs_with_time = [(str(record_time), call_sign) for record_time, call_sign in recent_net_records]
+                    print(f"半分钟内net呼叫数量: {len(call_signs_with_time)}")
+                else:
+                    print("没有找到半分钟内的net呼叫")
+                    
+                print(f"匹配的呼号数量: {len(call_signs_with_time)}")
+                
+                # 按时间倒序排序（最新的在前）
+                call_signs_with_time.sort(reverse=True, key=lambda x: x[0])
+                
+                # 去除连续重复的呼号，只保留一个
+                unique_call_signs = []
+                for _, call_sign in call_signs_with_time:
+                    if call_sign and (not unique_call_signs or call_sign != unique_call_signs[-1]):
+                        unique_call_signs.append(call_sign)
+                
+                print(f"去重后的呼号数量: {len(unique_call_signs)}")
+                print(f"唯一呼号列表: {unique_call_signs}")
+                print(f"备选框数量: {len(self.alternative_entries)}")
+                
+                # 清空所有备选框
+                for entry in self.alternative_entries:
+                    entry.delete(0, tk.END)
+                
+                # 将去重后的呼号按'用进到远'（最新的在前）的顺序填入备选框
+                for i, call_sign in enumerate(unique_call_signs[:len(self.alternative_entries)]):
+                    if call_sign and i < len(self.alternative_entries):
+                        print(f"填充备选框 {i}: {call_sign}")
+                        self.alternative_entries[i].delete(0, tk.END)
+                        self.alternative_entries[i].insert(0, call_sign)
+        except Exception as e:
+            print(f"更新通话记录和备选框时发生错误: {str(e)}")
+            # 确保在主线程中显示错误消息
+            self.root.after(0, lambda: messagebox.showerror("更新错误", f"填充呼号到备选框时出错: {str(e)}"))
+    
+    def select_walkie_talkie(self):
+        """打开对讲机选择对话框，包含品牌型号和最近使用两个标签页"""
+        # 确保可以访问tk模块
+        import tkinter as tk
+        from tkinter import ttk, messagebox
+        import sqlite3
+        
+        # 创建对讲机选择窗口
+        walkie_window = tk.Toplevel(self.root)
+        walkie_window.title("选择对讲机型号")
+        walkie_window.geometry("600x400")
+        walkie_window.transient(self.root)
+        walkie_window.grab_set()
+        
+        # 创建标签页控件
+        notebook = ttk.Notebook(walkie_window)
+        notebook.pack(fill=tk.BOTH, expand=True, padx=5, pady=5)
+        
+        # 创建'品牌型号'标签页
+        brand_model_tab = ttk.Frame(notebook)
+        notebook.add(brand_model_tab, text="品牌型号")
+        
+        # 创建'最近使用'标签页
+        recent_tab = ttk.Frame(notebook)
+        notebook.add(recent_tab, text="最近使用")
+        
+        # 品牌型号标签页内容
+        # 分割窗口为左右两部分：品牌列表和型号列表
+        paned = ttk.PanedWindow(brand_model_tab, orient=tk.HORIZONTAL)
+        paned.pack(fill=tk.BOTH, expand=True, padx=5, pady=5)
+        
+        # 品牌列表框架
+        brand_frame = ttk.Frame(paned, width=150)
+        paned.add(brand_frame, weight=1)
+        
+        # 型号列表框架
+        model_frame = ttk.Frame(paned)
+        paned.add(model_frame, weight=3)
+        
+        # 品牌列表
+        ttk.Label(brand_frame, text="品牌").pack(pady=5)
+        brand_scroll = ttk.Scrollbar(brand_frame)
+        brand_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        
+        brand_listbox = tk.Listbox(brand_frame, yscrollcommand=brand_scroll.set,
+                              font=("SimHei", 10), height=15)
+        brand_listbox.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        brand_scroll.config(command=brand_listbox.yview)
+        
+        # 型号列表
+        ttk.Label(model_frame, text="型号").pack(pady=5)
+        model_scroll = ttk.Scrollbar(model_frame)
+        model_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        
+        model_listbox = tk.Listbox(model_frame, yscrollcommand=model_scroll.set,
+                               font=("SimHei", 10), height=15)
+        model_listbox.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        model_scroll.config(command=model_listbox.yview)
+        
+        # 型号搜索框
+        search_frame = ttk.Frame(model_frame)
+        search_frame.pack(fill=tk.X, pady=5)
+        ttk.Label(search_frame, text="搜索:").pack(side=tk.LEFT, padx=5)
+        search_var = tk.StringVar()
+        search_entry = ttk.Entry(search_frame, textvariable=search_var)
+        search_entry = ttk.Entry(search_frame, textvariable=search_var, width=25)
+        search_entry.pack(side=tk.LEFT, padx=5)
+        
+        # 确保walkie_talkies表存在
+        try:
+            self.cursor.execute('''
+            CREATE TABLE IF NOT EXISTS walkie_talkies (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                brand TEXT NOT NULL,
+                model TEXT NOT NULL,
+                UNIQUE(brand, model)
+            )
+            ''')
+            self.conn.commit()
+        except sqlite3.Error as e:
+            print(f"创建walkie_talkies表失败: {str(e)}")
+        
+        # 获取所有品牌
+        brands = []
+        try:
+            self.cursor.execute('SELECT DISTINCT brand FROM walkie_talkies ORDER BY brand')
+            brands = [row[0] for row in self.cursor.fetchall()]
+            print(f"获取到 {len(brands)} 个品牌")
+        except sqlite3.Error as e:
+            messagebox.showerror("数据库错误", f"获取品牌列表失败: {str(e)}")
+        
+        # 填充品牌列表
+        def fill_brand_list():
+            brand_listbox.delete(0, tk.END)
+            try:
+                self.cursor.execute('SELECT DISTINCT brand FROM walkie_talkies ORDER BY brand')
+                brands = [row[0] for row in self.cursor.fetchall()]
+                for brand in brands:
+                    brand_listbox.insert(tk.END, brand)
+            except sqlite3.Error as e:
+                print(f"重新加载品牌列表失败: {str(e)}")
+        
+        fill_brand_list()
+        
+        # 显示选中品牌的型号
+        def show_models(event):
+            selected = brand_listbox.curselection()
+            if not selected:
+                return
+            brand = brand_listbox.get(selected[0])
+            model_listbox.delete(0, tk.END)
+            
+            try:
+                self.cursor.execute('SELECT model FROM walkie_talkies WHERE brand = ? ORDER BY model', (brand,))
+                models = self.cursor.fetchall()
+                for row in models:
+                    model_listbox.insert(tk.END, row[0])
+                print(f"品牌 {brand} 获取到 {len(models)} 个型号")
+            except sqlite3.Error as e:
+                messagebox.showerror("数据库错误", f"获取型号列表失败: {str(e)}")
+        
+        # 型号搜索功能
+        def search_models(*args):
+            search_text = search_var.get().lower()
+            selected = brand_listbox.curselection()
+            if not selected:
+                return
+            brand = brand_listbox.get(selected[0])
+            
+            model_listbox.delete(0, tk.END)
+            try:
+                self.cursor.execute('SELECT model FROM walkie_talkies WHERE brand = ? AND model LIKE ? ORDER BY model', 
+                                  (brand, f'%{search_text}%'))
+                models = self.cursor.fetchall()
+                for row in models:
+                    model_listbox.insert(tk.END, row[0])
+                print(f"品牌 {brand} 搜索 '{search_text}' 获取到 {len(models)} 个型号")
+            except sqlite3.Error as e:
+                messagebox.showerror("数据库错误", f"搜索型号失败: {str(e)}")
+        
+        # 添加新品牌型号的函数
+        def add_new_walkie_talkie():
+            # 创建添加对话框
+            add_window = tk.Toplevel(walkie_window)
+            add_window.title("添加对讲机型号")
+            add_window.geometry("300x200")
+            add_window.transient(walkie_window)
+            add_window.grab_set()
+            
+            # 添加品牌输入框
+            ttk.Label(add_window, text="品牌:").grid(row=0, column=0, padx=10, pady=15, sticky=tk.E)
+            new_brand_var = tk.StringVar()
+            new_brand_entry = ttk.Entry(add_window, textvariable=new_brand_var, width=20)
+            new_brand_entry.grid(row=0, column=1, padx=10, pady=15, sticky=tk.W)
+            
+            # 添加型号输入框
+            ttk.Label(add_window, text="型号:").grid(row=1, column=0, padx=10, pady=15, sticky=tk.E)
+            new_model_var = tk.StringVar()
+            new_model_entry = ttk.Entry(add_window, textvariable=new_model_var, width=20)
+            new_model_entry.grid(row=1, column=1, padx=10, pady=15, sticky=tk.W)
+            
+            # 保存按钮回调
+            def save_new_walkie_talkie():
+                new_brand = new_brand_var.get().strip()
+                new_model = new_model_var.get().strip()
+                
+                if not new_brand or not new_model:
+                    messagebox.showwarning("警告", "品牌和型号都不能为空")
+                    return
+                
+                try:
+                    # 插入新的品牌型号
+                    self.cursor.execute('INSERT INTO walkie_talkies (brand, model) VALUES (?, ?)', 
+                                      (new_brand, new_model))
+                    self.conn.commit()
+                    
+                    # 刷新品牌列表
+                    fill_brand_list()
+                    
+                    # 如果当前选中的品牌就是新添加的品牌，刷新型号列表
+                    selected = brand_listbox.curselection()
+                    if selected and brand_listbox.get(selected[0]) == new_brand:
+                        show_models(None)
+                    
+                    messagebox.showinfo("成功", f"已成功添加{new_brand}-{new_model}")
+                    add_window.destroy()
+                except sqlite3.IntegrityError:
+                    messagebox.showerror("错误", f"{new_brand}-{new_model} 已存在")
+                except sqlite3.Error as e:
+                    messagebox.showerror("数据库错误", f"保存失败: {str(e)}")
+            
+            # 按钮框架
+            btn_frame = ttk.Frame(add_window)
+            btn_frame.grid(row=2, column=0, columnspan=2, pady=15)
+            
+            # 保存和取消按钮
+            ttk.Button(btn_frame, text="保存", command=save_new_walkie_talkie).pack(side=tk.LEFT, padx=20)
+            ttk.Button(btn_frame, text="取消", command=add_window.destroy).pack(side=tk.LEFT, padx=20)
+        
+        # 选择型号并返回
+        def select_and_close():
+            print("[调试] select_and_close函数被调用")
+            selected = model_listbox.curselection()
+            print(f"[调试] 型号列表选中项: {selected}")
+            if selected:
+                try:
+                    print("[调试] 进入try块")
+                    # 获取当前选中的型号
+                    model = model_listbox.get(selected[0])
+                    print(f"[调试] 选中的型号: {model}")
+                    
+                    # 获取当前选中的品牌 - 强制获取当前显示型号列表对应的品牌
+                    brand_selected = brand_listbox.curselection()
+                    print(f"[调试] 品牌列表选中项: {brand_selected}")
+                    if brand_selected:
+                        brand = brand_listbox.get(brand_selected[0])
+                    else:
+                        # 强制获取当前显示型号列表对应的品牌（类似于QTH选择中的实现）
+                        print("[调试] 品牌列表未选中，强制获取品牌")
+                        if brand_listbox.size() > 0:
+                            # 尝试找到包含当前型号的品牌
+                            brand = ""
+                            # 遍历所有品牌
+                            for i in range(brand_listbox.size()):
+                                brand_candidate = brand_listbox.get(i)
+                                try:
+                                    # 查询该品牌下的所有型号
+                                    self.cursor.execute('SELECT model FROM walkie_talkies WHERE brand = ?', (brand_candidate,))
+                                    models = [row[0] for row in self.cursor.fetchall()]
+                                    # 检查当前选中的型号是否在该品牌下
+                                    if model in models:
+                                        brand = brand_candidate
+                                        break
+                                except sqlite3.Error:
+                                    continue
+                            
+                            # 如果没有找到，使用第一个品牌（应该是当前正在显示型号的品牌）
+                            if not brand and brand_listbox.size() > 0:
+                                brand = brand_listbox.get(0)
+                                print(f"[调试] 使用第一个品牌: {brand}")
+                        else:
+                            brand = "未知品牌"
+                            print("[调试] 没有可用的品牌")
+                    
+                    print(f"[调试] 最终确定的品牌: {brand}")
+                    # 设置设备为"品牌-型号"格式
+                    device_text = f"{brand}-{model}"
+                    
+                    # 简化实现，直接设置StringVar，与QTH选择保持一致
+                    print(f"[调试] 准备设置设备值: {device_text}")
+                    self.equipment_var.set(device_text)
+                    print(f"已选择对讲机: {device_text}")
+                    print(f"StringVar内容: {self.equipment_var.get()}")
+                    # 添加额外的检查，确认self.equipment_entry和self.equipment_var正确关联
+                    print(f"[调试] 设备输入框内容: {self.equipment_entry.get()}")
+                    print(f"[调试] 设备输入框textvariable: {self.equipment_entry['textvariable']}")
+                except Exception as e:
+                    print(f"[错误] 选择对讲机时发生错误: {str(e)}")
+                    import traceback
+                    traceback.print_exc()
+                    messagebox.showerror("错误", f"设置设备输入时发生错误: {str(e)}")
+                finally:
+                    print("[调试] 准备关闭窗口")
+                    walkie_window.destroy()
+        
+        # 绑定事件
+        brand_listbox.bind('<<ListboxSelect>>', show_models)
+        search_var.trace_add("write", search_models)
+        model_listbox.bind('<Double-1>', lambda e: select_and_close())
+        
+        # 按钮框架
+        btn_frame = ttk.Frame(walkie_window)
+        btn_frame.pack(fill=tk.X, padx=5, pady=10)
+        
+        # 添加按钮
+        ttk.Button(btn_frame, text="添加型号", command=add_new_walkie_talkie).pack(side=tk.LEFT, padx=5)
+        
+        # 确认和取消按钮
+        ttk.Button(btn_frame, text="确认", command=select_and_close).pack(side=tk.RIGHT, padx=5)
+        ttk.Button(btn_frame, text="取消", command=walkie_window.destroy).pack(side=tk.RIGHT, padx=5)
+        
+        # 默认选中第一个品牌
+        if brands:
+            brand_listbox.selection_set(0)
+            brand_listbox.event_generate('<<ListboxSelect>>')
+        
+        # 最近使用标签页实现
+        def setup_recent_tab():
+            """设置最近使用标签页内容"""
+            ttk.Label(recent_tab, text="最近使用的设备", font=("SimHei", 10, "bold")).pack(pady=10)
+            
+            # 创建最近使用设备列表
+            recent_scroll = ttk.Scrollbar(recent_tab)
+            recent_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+            
+            recent_listbox = tk.Listbox(recent_tab, yscrollcommand=recent_scroll.set,
+                                    font=("SimHei", 10), height=15)
+            recent_listbox.pack(fill=tk.BOTH, expand=True, padx=10, pady=5)
+            recent_scroll.config(command=recent_listbox.yview)
+            
+            # 获取最近使用的设备（按使用频率排序，限制10个）
+            try:
+                self.cursor.execute("""
+                    SELECT equipment, COUNT(*) as frequency 
+                    FROM roll_call_records 
+                    WHERE equipment IS NOT NULL AND equipment != '' 
+                    GROUP BY equipment 
+                    ORDER BY frequency DESC, MAX(record_time) DESC 
+                    LIMIT 10
+                """)
+                recent_equipments = self.cursor.fetchall()
+                
+                # 填充最近使用列表
+                for equipment, freq in recent_equipments:
+                    recent_listbox.insert(tk.END, f"{equipment} ({freq}次)")
+                
+                # 如果没有最近使用记录
+                if not recent_equipments:
+                    recent_listbox.insert(tk.END, "暂无最近使用记录")
+                    recent_listbox.config(state=tk.DISABLED)
+            except sqlite3.Error as e:
+                print(f"获取最近使用设备错误: {str(e)}")
+                recent_listbox.insert(tk.END, "获取最近使用记录失败")
+                recent_listbox.config(state=tk.DISABLED)
+            
+            # 从最近使用列表选择设备
+            def select_from_recent(event=None):
+                selected = recent_listbox.curselection()
+                if selected and recent_listbox.size() > 0 and recent_listbox.get(0) != "暂无最近使用记录":
+                    try:
+                        # 提取设备名称（去掉使用次数信息）
+                        selected_text = recent_listbox.get(selected[0])
+                        # 提取括号前的内容作为设备名称
+                        if " (" in selected_text:
+                            equipment_name = selected_text.split(" (")[0]
+                        else:
+                            equipment_name = selected_text
+                        
+                        # 设置设备值
+                        self.equipment_var.set(equipment_name)
+                        walkie_window.destroy()
+                    except Exception as e:
+                        print(f"选择最近使用设备错误: {str(e)}")
+            
+            # 绑定双击事件
+            recent_listbox.bind('<Double-1>', select_from_recent)
+            
+            # 添加确认按钮
+            ttk.Button(recent_tab, text="确认选择", command=select_from_recent).pack(pady=10)
+        
+        # 初始化最近使用标签页
+        setup_recent_tab()
+            
+    def select_city(self):
+        """打开城市选择对话框"""
+        # 创建城市选择窗口
+        city_window = tk.Toplevel(self.root)
+        city_window.title("选择城市")
+        # 设置窗口大小和位置（相对于父窗口居中）
+        city_window.geometry("500x500+%d+%d" % (
+            self.root.winfo_x() + (self.root.winfo_width() - 500) // 2,
+            self.root.winfo_y() + (self.root.winfo_height() - 500) // 2
+        ))
+        city_window.transient(self.root)
+        city_window.grab_set()
+        
+        # 分割窗口为左右两部分：省份列表和城市列表
+        paned = ttk.PanedWindow(city_window, orient=tk.HORIZONTAL)
+        paned.pack(fill=tk.BOTH, expand=True, padx=5, pady=5)
+        
+        # 省份列表框架
+        province_frame = ttk.Frame(paned, width=150)
+        paned.add(province_frame, weight=1)
+        
+        # 城市列表框架
+        city_frame = ttk.Frame(paned)
+        paned.add(city_frame, weight=3)
+        
+        # 省份列表
+        ttk.Label(province_frame, text="省份/地区").pack(pady=5)
+        province_scroll = ttk.Scrollbar(province_frame)
+        province_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        
+        province_listbox = tk.Listbox(province_frame, yscrollcommand=province_scroll.set, 
+                                      font=("SimHei", 10), height=15)
+        province_listbox.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        province_scroll.config(command=province_listbox.yview)
+        
+        # 填充省份列表
+        for province in self.provinces:
+            province_listbox.insert(tk.END, province)
+        
+        # 城市列表
+        ttk.Label(city_frame, text="城市").pack(pady=5)
+        city_scroll = ttk.Scrollbar(city_frame)
+        city_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        
+        city_listbox = tk.Listbox(city_frame, yscrollcommand=city_scroll.set,
+                                 font=("SimHei", 10), height=15)
+        city_listbox.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        city_scroll.config(command=city_listbox.yview)
+        
+        # 城市搜索框
+        search_frame = ttk.Frame(city_frame)
+        search_frame.pack(fill=tk.X, pady=5)
+        ttk.Label(search_frame, text="搜索:").pack(side=tk.LEFT, padx=5)
+        search_var = tk.StringVar()
+        search_entry = ttk.Entry(search_frame, textvariable=search_var, width=25)
+        search_entry.pack(side=tk.LEFT, padx=5)
+
+        # 创建区县列表框
+        district_label = ttk.Label(city_window, text="区县：")
+        district_label.pack(anchor=tk.W, padx=5, pady=5)
+        
+        district_frame = ttk.Frame(city_window)
+        district_frame.pack(fill=tk.BOTH, expand=True, padx=5, pady=5)
+        
+        district_listbox = tk.Listbox(district_frame, width=40, height=8)
+        district_listbox.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        
+        scrollbar_district = ttk.Scrollbar(district_frame, orient=tk.VERTICAL, command=district_listbox.yview)
+        scrollbar_district.pack(side=tk.RIGHT, fill=tk.Y)
+        district_listbox.configure(yscroll=scrollbar_district.set)
+
+        # 显示选中省份的城市
+        def show_cities(event):
+            selected = province_listbox.curselection()
+            if not selected:
+                return
+            province = province_listbox.get(selected[0])
+            city_listbox.delete(0, tk.END)
+            for city in self.city_list.get(province, []):
+                city_listbox.insert(tk.END, city)
+            
+            # 清空区县列表
+            district_listbox.delete(0, tk.END)
+        
+        # 城市搜索功能
+        def search_cities(*args):
+            search_text = search_var.get().lower()
+            selected = province_listbox.curselection()
+            if not selected:
+                return
+            province = province_listbox.get(selected[0])
+            
+            city_listbox.delete(0, tk.END)
+            for city in self.city_list.get(province, []):
+                if search_text in city.lower():
+                    city_listbox.insert(tk.END, city)
+        
+        # 显示选中城市的区县
+        def show_districts(event):
+            print("Debug: show_districts函数被调用")
+            
+            # 清空区县列表
+            district_listbox.delete(0, tk.END)
+            
+            # 获取选中的省份和城市
+            province_selected = province_listbox.curselection()
+            city_selected = city_listbox.curselection()
+            
+            print(f"Debug: province_listbox选中状态={province_selected}")
+            print(f"Debug: city_listbox选中状态={city_selected}")
+            
+            province = ""
+            city = ""
+            
+            # 首先尝试获取选中的城市
+            if city_selected:
+                city = city_listbox.get(city_selected[0])
+                print(f"Debug: 成功获取选中的城市={city}")
+            elif hasattr(show_districts, 'last_selected_city'):
+                # 优先使用最后选中的城市
+                last_city = show_districts.last_selected_city
+                # 检查最后选中的城市是否在当前城市列表中
+                cities = []
+                for i in range(city_listbox.size()):
+                    cities.append(city_listbox.get(i))
+                if last_city in cities:
+                    city = last_city
+                    print(f"Debug: 未选中城市，使用最后选中的城市={city}")
+                    # 自动选中最后选中的城市
+                    for i, c in enumerate(cities):
+                        if c == city:
+                            city_listbox.selection_set(i)
+                            city_listbox.see(i)
+                            break
+                else:
+                    # 如果最后选中的城市不在当前列表中，使用第一个城市
+                    city = city_listbox.get(0)
+                    print(f"Debug: 未选中城市，最后选中的城市不在当前列表中，使用第一个城市={city}")
+            elif city_listbox.size() > 0:
+                # 优先使用第一个城市，避免在初始化时依赖可能不存在的属性
+                city = city_listbox.get(0)
+                print(f"Debug: 未选中城市，使用第一个城市={city}")
+            else:
+                print("Debug: 没有可用的城市数据")
+                return
+            
+            # 获取选中的省份
+            if province_selected:
+                province = province_listbox.get(province_selected[0])
+            else:
+                # 强制获取省份（如果有选中的城市）
+                if city and province_listbox.size() > 0:
+                    # 查找哪个省份包含当前选择的城市
+                    for i in range(province_listbox.size()):
+                        prov = province_listbox.get(i)
+                        if prov in self.city_list and city in self.city_list[prov]:
+                            province = prov
+                            break
+                    else:
+                        # 如果找不到，使用第一个省份
+                        province = province_listbox.get(0)
+                    print(f"Debug: 强制获取省份={province}")
+                else:
+                    province = ""
+            
+            # 初始化或更新last_selected_city属性
+            if not hasattr(show_districts, 'last_selected_city'):
+                show_districts.last_selected_city = city
+                print(f"Debug: 初始化last_selected_city={city}")
+            else:
+                show_districts.last_selected_city = city
+                print(f"Debug: 更新last_selected_city={city}")
+            
+            # 调试输出检查district_map是否存在
+            print(f"Debug: district_map是否存在: {hasattr(self, 'district_map')}")
+            if hasattr(self, 'district_map'):
+                print(f"Debug: district_map的类型: {type(self.district_map)}")
+                print(f"Debug: district_map的键数量: {len(self.district_map) if isinstance(self.district_map, dict) else '不是字典'}")
+            
+            # 尝试获取区县数据并填充列表
+            if hasattr(self, 'district_map') and isinstance(self.district_map, dict):
+                # 检查当前省份和城市的键是否在district_map中
+                key = (province, city)
+                print(f"Debug: 检查键: {key} 是否在district_map中")
+                
+                if key in self.district_map:
+                    districts = self.district_map[key]
+                    print(f"Debug: 找到区县数据，数量: {len(districts)}")
+                    for district in districts:
+                        district_listbox.insert(tk.END, district)
+                    print(f"Debug: 成功加载{len(districts)}个区县数据")
+                else:
+                    # 如果没有找到，尝试使用备用键格式（去除市后缀）
+                    city_without_suffix = city.replace("市", "").replace("自治州", "").replace("地区", "")
+                    alternative_key = (province, city_without_suffix)
+                    print(f"Debug: 尝试备用键格式: {alternative_key}")
+                    
+                    if alternative_key in self.district_map:
+                        districts = self.district_map[alternative_key]
+                        print(f"Debug: 使用备用键找到区县数据，数量: {len(districts)}")
+                        for district in districts:
+                            district_listbox.insert(tk.END, district)
+                        print(f"Debug: 成功加载{len(districts)}个区县数据")
+                    else:
+                        # 如果没有区县数据，添加提示信息
+                        print(f"Debug: 未找到区县数据，显示'暂无区县数据'")
+                        district_listbox.insert(tk.END, "暂无区县数据")
+            else:
+                # 如果district_map不存在或不是字典，创建它
+                print("Debug: district_map不存在或不是字典，创建新的district_map")
+                self.district_map = {}
+                district_listbox.insert(tk.END, "暂无区县数据")
+
+        # 区县选择事件处理
+        def on_district_select(event):
+            selected = district_listbox.curselection()
+            if selected:
+                selected_district = district_listbox.get(selected[0])
+                print(f"Debug: 用户选中区县={selected_district}")
+                # 保存选中的区县
+                on_district_select.selected_district = selected_district
+            else:
+                # 清除保存的区县
+                if hasattr(on_district_select, 'selected_district'):
+                    delattr(on_district_select, 'selected_district')
+
+        # 选择城市并返回
+        def select_and_close():
+            selected = city_listbox.curselection()
+            if selected:
+                # 获取当前选中的城市
+                city = city_listbox.get(selected[0])
+                
+                # 获取当前选中的省份 - 强制获取当前显示城市列表对应的省份
+                province_selected = province_listbox.curselection()
+                if province_selected:
+                    province = province_listbox.get(province_selected[0])
+                else:
+                    # 强制选择第一个省份（应该是当前正在显示城市的省份）
+                    if province_listbox.size() > 0:
+                        # 查找哪个省份包含当前选择的城市
+                        for i in range(province_listbox.size()):
+                            prov = province_listbox.get(i)
+                            if prov in self.city_list and city in self.city_list[prov]:
+                                province = prov
+                                break
+                        else:
+                            # 如果找不到，使用第一个省份
+                            province = province_listbox.get(0)
+                        print(f"Debug: 强制获取省份={province}")
+                    else:
+                        province = ""
+                        print("Debug: 没有可用的省份")
+                    
+                # 添加调试信息，查看实际的值
+                print(f"Debug: 省份={province}, 城市={city}")
+                
+                # 尝试获取选中的区县
+                district_selected = district_listbox.curselection()
+                district = ""
+                # 优先使用on_district_select保存的区县
+                if hasattr(on_district_select, 'selected_district'):
+                    district = on_district_select.selected_district
+                    print(f"Debug: 使用保存的选中区县={district}")
+                elif district_selected:
+                    district = district_listbox.get(district_selected[0])
+                    print(f"Debug: 成功获取选中的区县={district}")
+                else:
+                    print("Debug: 未选中区县")
+                    # 如果没有选中区县，不自动选择，保持为空字符串
+                    print(f"Debug: 不自动选择区县，保持为空")
+                
+                # 对于直辖市等特殊情况，只显示城市名
+                special_cities = ['北京市', '上海市', '天津市', '重庆市']
+                if city in special_cities:
+                    if district and district != "暂无区县数据":
+                        print(f"Debug: 特殊城市带区县，设置QTH={city}-{district}")
+                        self.qth_var.set(f"{city}-{district}")
+                    else:
+                        print(f"Debug: 特殊城市，设置QTH={city}")
+                        self.qth_var.set(city)
+                else:
+                    if district and district != "暂无区县数据":
+                        # 显示完整的'省份-城市-区县'格式
+                        full_qth = f"{province}-{city}-{district}"
+                        print(f"Debug: 非特殊城市带区县，设置QTH={full_qth}")
+                        self.qth_var.set(full_qth)
+                    else:
+                        # 强制显示完整的'省份-城市'格式
+                        # 使用'-'作为省份和城市之间的分隔符
+                        full_qth = f"{province}-{city}"
+                        print(f"Debug: 非特殊城市，设置QTH={full_qth}")
+                        self.qth_var.set(full_qth)
+                city_window.destroy()
+        
+        # 绑定事件
+        province_listbox.bind('<<ListboxSelect>>', show_cities)
+        search_var.trace_add("write", search_cities)
+        city_listbox.bind('<<ListboxSelect>>', show_districts)
+        city_listbox.bind('<Double-1>', lambda e: select_and_close())
+        district_listbox.bind('<<ListboxSelect>>', on_district_select)
+        district_listbox.bind('<Double-1>', lambda e: select_and_close())
+        
+        # 确认和取消按钮
+        btn_frame = ttk.Frame(city_window)
+        btn_frame.pack(fill=tk.X, padx=5, pady=10)
+        
+        ttk.Button(btn_frame, text="确认", command=select_and_close).pack(side=tk.RIGHT, padx=5)
+        ttk.Button(btn_frame, text="取消", command=city_window.destroy).pack(side=tk.RIGHT, padx=5)
+        
+        # 默认选中第一个省份
+        if self.provinces:
+            province_listbox.selection_set(0)
+            province_listbox.event_generate('<<ListboxSelect>>')
+    
+    def on_operator_call_sign_change(self, *args):
+        """当主控呼号发生变化时，将其转换为大写并过滤中文字符"""
+        # 如果是程序自动更新，不执行处理逻辑，防止循环
+        if self.updating_operator_call_sign:
+            return
+            
+        operator_call_sign = self.operator_call_sign_var.get().strip()
+        
+        # 过滤中文字符（保留非中文字符）
+        # 使用正则表达式匹配中文字符
+        import re
+        filtered_call_sign = re.sub(r'[\u4e00-\u9fff]+', '', operator_call_sign)
+        
+        # 如果过滤后与原字符串不同，则更新
+        if filtered_call_sign != operator_call_sign:
+            operator_call_sign = filtered_call_sign
+        
+        # 如果主控呼号不为空且包含小写字母，则转换为大写
+        if operator_call_sign and operator_call_sign != operator_call_sign.upper():
+            self.updating_operator_call_sign = True  # 设置标志防止循环
+            self.operator_call_sign_var.set(operator_call_sign.upper())
+            self.updating_operator_call_sign = False  # 重置标志
+        # 如果只是过滤了中文字符，也需要更新
+        elif filtered_call_sign != self.operator_call_sign_var.get().strip():
+            self.updating_operator_call_sign = True  # 设置标志防止循环
+            self.operator_call_sign_var.set(filtered_call_sign)
+            self.updating_operator_call_sign = False  # 重置标志
+            
+    def on_call_sign_change(self, *args):
+        """当呼号发生变化时，从数据库查询并填充历史信息，同时将呼号转换为大写，识别呼号前缀并填充省份信息"""
+        # 如果是程序自动更新，不执行处理逻辑，防止循环
+        if self.updating_call_sign:
+            return
+            
+        call_sign = self.call_sign_var.get().strip()
+        
+        # 如果呼号不为空且包含小写字母，则转换为大写
+        if call_sign and call_sign != call_sign.upper():
+            self.updating_call_sign = True  # 设置标志防止循环
+            self.call_sign_var.set(call_sign.upper())
+            self.updating_call_sign = False  # 重置标志
+            # 更新后重新获取大写的呼号
+            call_sign = self.call_sign_var.get().strip()
+        
+        if not call_sign:
+            self.history_tooltip.config(text="")
+            # 清空省份信息
+            self.province_var.set("")
+            return
+            
+        # 使用呼号前缀识别省份
+        try:
+            import call_sign_province_mapper
+            recognized_province = call_sign_province_mapper.call_sign_province_mapper.recognize_province(call_sign)
+            # 设置省份信息
+            self.province_var.set(recognized_province if recognized_province else "")
+        except Exception as e:
+            print(f"识别省份时发生错误: {str(e)}")
+            self.province_var.set("")
+            
+        try:
+            # 首先从call_sign_library表中查找精确匹配
+            self.cursor.execute('''
+            SELECT qth, equipment, power 
+            FROM call_sign_library 
+            WHERE call_sign = ?
+            ''', (call_sign,))
+            
+            result = self.cursor.fetchone()
+            
+            if result:
+                qth, equipment, power = result
+                # 填充从呼号库获取的信息
+                self.qth_var.set(qth)
+                self.equipment_var.set(equipment)
+                self.power_var.set(power)  # 填充功率信息
+                # access_method保持为空，因为call_sign_library表中没有这个字段
+                self.access_method_var.set("")
+                # 显示提示信息
+                self.history_tooltip.config(
+                    text=f"已加载呼号库信息: {call_sign}"
+                )
+            else:
+                # 如果呼号库中未找到，再从call_signs历史表中查找
+                self.cursor.execute('''
+                SELECT qth, equipment, power, access_method, last_updated 
+                FROM call_signs 
+                WHERE call_sign = ?
+                ''', (call_sign,))
+                
+                result = self.cursor.fetchone()
+                
+                if result:
+                    qth, equipment, power, access_method, last_updated = result
+                    # 填充历史信息，包括功率
+                    self.qth_var.set(qth)
+                    self.equipment_var.set(equipment)
+                    self.power_var.set(power)  # 填充功率信息
+                    self.access_method_var.set(access_method)
+                    # 显示提示信息
+                    self.history_tooltip.config(
+                        text=f"已加载历史记录 (最后更新: {last_updated})"
+                    )
+                else:
+                    # 查找相似匹配，提供建议
+                    self.cursor.execute('''
+                    SELECT call_sign 
+                    FROM call_sign_library 
+                    WHERE call_sign LIKE ?
+                    LIMIT 5
+                    ''', (f'%{call_sign}%',))
+                    
+                    suggestions = self.cursor.fetchall()
+                    if suggestions:
+                        suggested = ", ".join([s[0] for s in suggestions])
+                        self.history_tooltip.config(
+                            text=f"未找到精确匹配，相似呼号: {suggested}"
+                        )
+                    else:
+                        self.history_tooltip.config(text="无呼号库和历史记录")
+                    
+        except sqlite3.Error as e:
+            self.history_tooltip.config(text=f"数据库查询错误: {str(e)}")
+    
+    def on_qth_change(self, *args):
+        """处理QTH输入变化，实现拼音自动转换为城市名称，支持声母简写和模糊匹配，按省、市、区层级匹配，并有下拉选择功能"""
+        # 防止转换循环
+        if hasattr(self, 'qth_updating') and self.qth_updating:
+            return
+        
+        qth_text = self.qth_var.get().strip()
+        
+        # 如果已经是中文，不进行转换
+        if self.is_chinese(qth_text):
+            # 检查是否已经包含省份信息（有两个以上的中文字符）
+            # 这可以防止通过选择城市设置的完整信息被拼音转换覆盖
+            if len(qth_text) > 2:
+                return
+        
+        # 如果已经存在下拉列表，先销毁它
+        if hasattr(self, 'qth_dropdown') and self.qth_dropdown.winfo_exists():
+            self.qth_dropdown.destroy()
+        
+        # 定义常见省份的缩写映射（从数据库中得知的）
+        # 包含3字母和2字母缩写，支持2+2、2+3、3+2等不同匹配格式
+        province_abbrs = {
+            # 3字母缩写
+            'lns': '辽宁省', 'bjs': '北京市', 'shs': '上海市',
+            'tjs': '天津市', 'cqs': '重庆市',
+            'jss': '江苏省', 'zjs': '浙江省', 'gds': '广东省',
+            'sds': '山东省', 'hns': '河南省', 'scs': '四川省',
+            'hbs': '河北省', 'hljs': '黑龙江省',  # 修正: 根据数据库实际存储，hbs代表河北省
+            'fjs': '福建省', 'ahs': '安徽省',
+            'sxs': '山西省',
+            # 2字母缩写，支持2+2、2+3的匹配格式
+            'ln': '辽宁省', 'bj': '北京市', 'sh': '上海市',
+            'tj': '天津市', 'cq': '重庆市',
+            'js': '江苏省', 'zj': '浙江省', 'gd': '广东省',
+            'sd': '山东省', 'hn': '河南省', 'sc': '四川省',
+            'hb': '河北省', 'hlj': '黑龙江省', 'fj': '福建省', 'ah': '安徽省',
+            'sx': '山西省'
+        }
+        
+        # 定义直辖市列表
+        municipalities = ['北京市', '上海市', '天津市', '重庆市']
+        
+        # 检查是否为拼音或声母简写，尝试转换
+        if self.is_pinyin(qth_text):
+            # 转换为小写
+            input_str = qth_text.lower()
+            
+            print(f"开始处理拼音输入: {input_str}")
+            
+            # 对于单个字母的输入，不直接进行精确匹配，而是显示所有以该字母开头的城市选项
+            # 这样用户可以从下拉列表中选择，而不是直接定位到单个城市
+            if len(input_str) == 1:
+                pass  # 不执行精确匹配，继续下面的模糊匹配逻辑
+            else:
+                # 精确匹配
+                if input_str in self.city_pinyin_map:
+                    self.qth_updating = True
+                    self.qth_var.set(self.city_pinyin_map[input_str])
+                    self.qth_updating = False
+                    self.history_tooltip.config(text=f"已自动转换: {input_str} → {self.city_pinyin_map[input_str]}")
+                    return
+            
+            # 模糊匹配
+            matches = []
+            
+            # 获取当前已输入的省市信息，用于层级匹配
+            current_qth = self.qth_var.get().strip()
+            selected_province = None
+            selected_city = None
+            
+            # 检查当前QTH中是否已经包含省份或城市信息
+            for province in self.provinces:
+                if province in current_qth:
+                    selected_province = province
+                    # 查找该省份下的城市
+                    for city in self.city_list.get(province, []):
+                        if city in current_qth:
+                            selected_city = city
+                            break
+                    break
+            
+            # 优化: 组合拼音匹配 (例如'lnslys' 对应 '辽宁省辽阳市')
+            # 直接利用数据库中的首字母信息进行匹配
+            if not matches and len(input_str) >= 4:
+                
+                try:
+                    # 连接数据库
+                    conn = sqlite3.connect(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'call_sign_history.db'))
+                    cursor = conn.cursor()
+                    
+                    # 处理输入字符串，转换为适合SQL LIKE查询的模式
+                    # 特别是对于'lnslys'这样的输入，我们需要查找包含'lns'和'lys'的记录
+                    input_str_lower = input_str.lower()
+                    
+                    found_province = None
+                    city_part = None
+                    abbr_found = None
+                    
+                    # 先处理特殊格式（如'lnly'、'lnsy'等）
+                    # 这些特殊格式不需要严格遵循省+城市的结构
+                    found_province = None
+                    city_part = None
+                    abbr_found = None
+                    
+                    # 1. 检查是否有特殊城市缩写匹配（如'ly'、'lys'、'sy'、'sys'）
+                    special_city_match = None
+                    if 'ly' in input_str_lower or 'lys' in input_str_lower:
+                        special_city_match = '辽阳市'
+                        # 优先查找3字母缩写
+                        for abbr in ['lns']:
+                            if abbr in input_str_lower:
+                                found_province = '辽宁省'
+                                abbr_found = abbr
+                                city_part = input_str_lower.replace(abbr, '', 1).strip()
+                                break
+                        # 如果没找到3字母缩写，查找2字母缩写
+                        if not found_province:
+                            for abbr in ['ln']:
+                                if abbr in input_str_lower:
+                                    found_province = '辽宁省'
+                                    abbr_found = abbr
+                                    city_part = input_str_lower.replace(abbr, '', 1).strip()
+                                    break
+                    elif 'sy' in input_str_lower or 'sys' in input_str_lower or 'lnsy' in input_str_lower:
+                        special_city_match = '沈阳市'
+                        # 优先查找3字母缩写
+                        for abbr in ['lns']:
+                            if abbr in input_str_lower:
+                                found_province = '辽宁省'
+                                abbr_found = abbr
+                                city_part = input_str_lower.replace(abbr, '', 1).strip()
+                                break
+                        # 如果没找到3字母缩写，查找2字母缩写
+                        if not found_province:
+                            for abbr in ['ln']:
+                                if abbr in input_str_lower:
+                                    found_province = '辽宁省'
+                                    abbr_found = abbr
+                                    city_part = input_str_lower.replace(abbr, '', 1).strip()
+                                    break
+                    else:
+                        # 2. 检查输入是否包含已知的省份缩写，并确保有额外的城市部分
+                        # 优先检查3字母缩写
+                        for abbr in sorted(province_abbrs.keys(), key=len, reverse=True):
+                            if abbr in input_str_lower:
+                                # 提取缩写后的部分作为城市部分
+                                city_part = input_str_lower.replace(abbr, '', 1).strip()
+                                # 确保有城市部分且长度至少为1
+                                if len(city_part) >= 1:
+                                    found_province = province_abbrs[abbr]
+                                    abbr_found = abbr
+                                    break
+                    
+                    # 3. 对于直辖市，允许直接匹配城市部分
+                    if not found_province:
+                        for abbr, province in province_abbrs.items():
+                            if province in municipalities and abbr in input_str_lower:
+                                # 直辖市可以直接匹配，不需要严格的省+城市结构
+                                found_province = province
+                                abbr_found = abbr
+                                city_part = input_str_lower
+                                break
+                    
+                    # 如果找到了省份和城市部分，查询该省份下匹配城市部分的记录
+                    if found_province and city_part:
+                        print(f"  找到省份: {found_province} (缩写: {abbr_found})")
+                        print(f"  提取的城市部分: '{city_part}' (长度: {len(city_part)})")
+                        
+                        # 对于辽宁省的特殊处理，支持2+2、2+3、3+2、3+3等不同格式
+                        if found_province == '辽宁省':
+                            # 构建SQL查询，支持精确匹配不同城市的拼音组合
+                            # 改进点：通过更精确的匹配条件区分'lnly'和'lncy'，避免互相干扰
+                            sql_query = """
+                                SELECT DISTINCT 省, 市 FROM qth_data 
+                                WHERE 省 = ? 
+                                AND 市 IS NOT NULL 
+                                AND (
+                                    -- 精确匹配组合格式：省份+城市
+                                    (首字母 LIKE ? AND 首字母 NOT LIKE ?)  -- 完整匹配但排除特定组合
+                                    OR 
+                                    -- 对于2+2格式的优化匹配（如ln+ly, ln+cy等）
+                                    (首字母 LIKE ? AND 市 LIKE ?)
+                                )
+                                LIMIT 20
+                            """
+                            
+                            # 提取城市部分
+                            city_part_lower = city_part.lower()
+                            
+                            # 构建更精确的匹配模式，避免不同城市间的拼音冲突
+                            pattern_complete = f'%{abbr_found}%{city_part}%'
+                            
+                            # 针对'ly'和'cy'的特殊排除逻辑，确保它们不会互相干扰
+                            if city_part_lower == 'ly':
+                                pattern_exclude = '%cys lys%'  # 排除朝阳市包含'lys'的情况
+                                specific_city = '辽阳市'
+                            elif city_part_lower == 'cy':
+                                pattern_exclude = '%lys%'  # 排除辽阳市包含'lys'的情况
+                                specific_city = '朝阳市'
+                            else:
+                                pattern_exclude = '%'
+                                specific_city = '%'
+                            
+                            # 构建特定的匹配模式
+                            pattern_specific = f'%{abbr_found[:2]}%{city_part[:2]}%'
+                            
+                            # 执行查询
+                            cursor.execute(sql_query, (found_province, pattern_complete, pattern_exclude, pattern_specific, specific_city))
+                            print(f"  应用辽宁优化匹配模式: {pattern_complete}, 排除: {pattern_exclude}, 特定城市: {specific_city}")
+                        else:
+                            # 构建通用的SQL查询，支持2+2、2+3、3+2、3+3等不同格式
+                            sql_query = """
+                                SELECT DISTINCT 省, 市 FROM qth_data 
+                                WHERE 省 = ? 
+                                AND 市 IS NOT NULL 
+                                AND (
+                                    首字母 LIKE ? 
+                                    OR 首字母 LIKE ?
+                                    OR 首字母 LIKE ?
+                                    OR 首字母 LIKE ?
+                                    OR 首字母 LIKE ?
+                                )
+                                LIMIT 20
+                            """
+                            
+                            # 构建多种匹配模式
+                            pattern1 = f'%{abbr_found}%{city_part}%'  # 完整匹配
+                            pattern2 = f'%{abbr_found[:2]}%{city_part}%' if len(abbr_found) == 3 else f'%{abbr_found}%{city_part[:2]}%'  # 2+2或2+3格式
+                            pattern3 = f'%{city_part}%'  # 只匹配城市部分
+                            pattern4 = f'%{abbr_found}%{city_part[:2]}%'  # 对于3+2格式
+                            pattern5 = f'%{abbr_found[:2]}%{city_part[:2]}%'  # 对于2+2格式
+                            
+                            # 执行查询
+                            cursor.execute(sql_query, (found_province, pattern1, pattern2, pattern3, pattern4, pattern5))
+                            print(f"  应用多模式匹配: {pattern1}, {pattern2}, {pattern3}, {pattern4}, {pattern5}")
+                        
+                        results = cursor.fetchall()
+                        for province, city in results:
+                            if city and city.strip():
+                                matches.append((-1, len(input_str), input_str, f"{province}-{city}"))
+                    
+                    # 如果没有找到特定省份的匹配，尝试更通用的查询
+                    if not matches:
+                        # 构建通用的SQL查询，查找首字母中包含输入字符串的记录
+                        patterns = [
+                            f'%{input_str_lower}%',  # 原始模式
+                            f'%{input_str_lower[:3]}%{input_str_lower[3:]}%' if len(input_str_lower) > 3 else None
+                        ]
+                        
+                        # 执行所有有效的查询模式
+                        for pattern in patterns:
+                            if pattern:
+                                cursor.execute("""
+                                    SELECT DISTINCT 省, 市 FROM qth_data 
+                                    WHERE 市 IS NOT NULL 
+                                    AND 首字母 LIKE ? 
+                                    LIMIT 20
+                                """, (pattern,))
+                                
+                                results = cursor.fetchall()
+                                for province, city in results:
+                                    if city and city.strip():
+                                        matches.append((-1, len(input_str), input_str, f"{province}-{city}"))
+                        
+                        # 如果还没有匹配，尝试针对特定组合的特殊处理
+                        if 'lnslys' in input_str_lower or 'lnly' in input_str_lower:
+                            cursor.execute("""
+                                SELECT DISTINCT 省, 市 FROM qth_data 
+                                WHERE 省 = '辽宁省' AND 市 = '辽阳市'
+                                LIMIT 1
+                            """)
+                            result = cursor.fetchone()
+                            if result:
+                                province, city = result
+                                matches.append((-1, len(input_str), input_str, f"{province}-{city}"))
+                        elif 'lnsy' in input_str_lower or 'lnsys' in input_str_lower:
+                            cursor.execute("""
+                                SELECT DISTINCT 省, 市 FROM qth_data 
+                                WHERE 省 = '辽宁省' AND 市 = '沈阳市'
+                                LIMIT 1
+                            """)
+                            result = cursor.fetchone()
+                            if result:
+                                province, city = result
+                                matches.append((-1, len(input_str), input_str, f"{province}-{city}"))
+                    
+                    # 去重匹配结果
+                    seen = set()
+                    unique_matches = []
+                    for match in matches:
+                        if match[3] not in seen:
+                            seen.add(match[3])
+                            unique_matches.append(match)
+                    matches = unique_matches
+                    
+                except Exception as e:
+                    # 防止数据库操作错误影响整体功能
+                    print(f"组合拼音匹配时数据库操作出错: {e}")
+                finally:
+                    if 'conn' in locals():
+                        conn.close()
+            
+            # 新增: 改进的声母处理和模糊匹配逻辑
+            # 1. 增强的声母简写匹配（支持3个以上字母的特殊情况）
+            # 层级匹配逻辑
+            if selected_province and selected_city:
+                # 如果已经选择了省和市，只匹配区县
+                for district in self.district_map.get((selected_province, selected_city), []):
+                    district_pinyin = district.replace("市", "").replace("自治州", "").replace("地区", "").lower()
+                    syllables = re.findall(r'[a-zA-Zāáǎàēéěèīíǐìōóǒòūúǔùǖǘǚǜü]+', district_pinyin)
+                    initials = ''.join([s[0] for s in syllables])
+                    # 同时检查startswith和包含关系
+                    if initials.startswith(input_str) or input_str in initials:
+                        # 计算匹配评分：完全匹配得分最高，前缀匹配次之，包含匹配最后
+                        score = 0 if initials == input_str else (1 if initials.startswith(input_str) else 2)
+                        matches.append((score, len(initials), district_pinyin, f"{selected_province}-{selected_city}{district}"))
+            elif selected_province:
+                # 如果已经选择了省，只匹配该省下的市
+                for city in self.city_list.get(selected_province, []):
+                    city_pinyin = city.replace("市", "").replace("自治州", "").replace("地区", "").lower()
+                    syllables = re.findall(r'[a-zA-Zāáǎàēéěèīíǐìōóǒòūúǔùǖǘǚǜü]+', city_pinyin)
+                    initials = ''.join([s[0] for s in syllables])
+                    # 同时检查startswith和包含关系
+                    if initials.startswith(input_str) or input_str in initials:
+                        # 计算匹配评分
+                        score = 0 if initials == input_str else (1 if initials.startswith(input_str) else 2)
+                        matches.append((score, len(initials), city_pinyin, f"{selected_province}-{city}"))
+            else:
+                # 如果没有选择省，只匹配直辖市
+                for abbr, province in province_abbrs.items():
+                    if province in municipalities:
+                        # 直接匹配直辖市
+                        if input_str in abbr or abbr in input_str:
+                            # 获取直辖市下的城市列表（通常只有一个）
+                            for city in self.city_list.get(province, []):
+                                matches.append((2, 0, input_str, f"{province}-{city}"))
+                                break
+                        else:
+                            # 尝试匹配直辖市内的区
+                            for city in self.city_list.get(province, []):
+                                for district in self.district_map.get((province, city), []):
+                                    district_pinyin = district.replace("市", "").replace("区", "").lower()
+                                    syllables = re.findall(r'[a-zA-Zāáǎàēéěèīíǐìōóǒòūúǔùǖǘǚǜü]+', district_pinyin)
+                                    initials = ''.join([s[0] for s in syllables])
+                                    if initials.startswith(input_str) or input_str in initials:
+                                        matches.append((2, len(initials), district_pinyin, f"{province}-{city}{district}"))
+                                        break
+                            if matches:
+                                break
+                        
+            # 2. 增强的拼音前缀匹配
+            if not matches:
+                if selected_province and selected_city:
+                    # 如果已经选择了省和市，只匹配区县
+                    for district in self.district_map.get((selected_province, selected_city), []):
+                        district_pinyin = district.replace("市", "").replace("自治州", "").replace("地区", "").lower()
+                        if district_pinyin.startswith(input_str):
+                            matches.append((3, len(district_pinyin), district_pinyin, f"{selected_province}-{selected_city}{district}"))
+                elif selected_province:
+                    # 如果已经选择了省，只匹配该省下的市
+                    for city in self.city_list.get(selected_province, []):
+                        city_pinyin = city.replace("市", "").replace("自治州", "").replace("地区", "").lower()
+                        if city_pinyin.startswith(input_str):
+                            matches.append((3, len(city_pinyin), city_pinyin, f"{selected_province}-{city}"))
+                else:
+                    # 如果没有选择省，只匹配直辖市
+                    for abbr, province in province_abbrs.items():
+                        if province in municipalities and input_str in abbr:
+                            # 获取直辖市下的城市列表（通常只有一个）
+                            for city in self.city_list.get(province, []):
+                                matches.append((3, len(abbr), input_str, f"{province}-{city}"))
+                                break
+            
+            # 3. 增强的拼音包含匹配
+            if not matches:
+                if selected_province and selected_city:
+                    # 如果已经选择了省和市，只匹配区县
+                    for district in self.district_map.get((selected_province, selected_city), []):
+                        district_pinyin = district.replace("市", "").replace("自治州", "").replace("地区", "").lower()
+                        if input_str in district_pinyin:
+                            matches.append((4, district_pinyin.index(input_str), district_pinyin, f"{selected_province}-{selected_city}{district}"))
+                elif selected_province:
+                    # 如果已经选择了省，只匹配该省下的市
+                    for city in self.city_list.get(selected_province, []):
+                        city_pinyin = city.replace("市", "").replace("自治州", "").replace("地区", "").lower()
+                        if input_str in city_pinyin:
+                            matches.append((4, city_pinyin.index(input_str), city_pinyin, f"{selected_province}-{city}"))
+                else:
+                    # 如果没有选择省，只匹配直辖市
+                    for abbr, province in province_abbrs.items():
+                        if province in municipalities and input_str in abbr:
+                            # 获取直辖市下的城市列表（通常只有一个）
+                            for city in self.city_list.get(province, []):
+                                matches.append((4, 0, input_str, f"{province}-{city}"))
+                                break
+            
+            # 对匹配结果排序（使用多维度评分系统）
+            matches.sort(key=lambda x: (x[0], x[1], len(x[2])))  # 按评分、匹配位置/长度、拼音长度排序
+            
+            # 处理匹配结果
+            if matches:
+                # 提取唯一的城市名称
+                unique_matches = {}  
+                for score, _, _, city_name in matches:
+                    if city_name not in unique_matches or score < unique_matches[city_name][0]:
+                        unique_matches[city_name] = (score, city_name)
+                
+                # 按评分排序唯一匹配结果
+                sorted_unique = sorted(unique_matches.values(), key=lambda x: x[0])
+                
+                # 准备显示的匹配结果列表
+                display_matches = [city_name for _, city_name in sorted_unique]
+                
+                # 如果只有一个匹配结果，自动填充到输入框
+                if len(sorted_unique) == 1:
+                    self.qth_updating = True
+                    matched_city = sorted_unique[0][1]
+                    self.qth_var.set(matched_city)
+                    self.qth_updating = False
+                    self.history_tooltip.config(text=f"已自动填充: {input_str} → {matched_city}")
+                else:
+                    # 显示下拉列表供选择
+                    try:
+                        # 销毁已存在的下拉列表
+                        if hasattr(self, 'qth_dropdown') and self.qth_dropdown.winfo_exists():
+                            self.qth_dropdown.destroy()
+                        
+                        # 创建下拉列表窗口
+                        self.qth_dropdown = tk.Toplevel(self.root)
+                        self.qth_dropdown.overrideredirect(True)  # 无边框窗口
+                        
+                        # 获取QTH输入框的位置，用于定位下拉列表
+                        x = self.qth_entry.winfo_rootx()
+                        y = self.qth_entry.winfo_rooty() + self.qth_entry.winfo_height()
+                        self.qth_dropdown.geometry(f"{self.qth_entry.winfo_width()}x{min(200, len(display_matches) * 25)}+{x}+{y}")
+                        
+                        # 创建列表框
+                        listbox = tk.Listbox(self.qth_dropdown, font=('SimHei', 10))
+                        listbox.pack(fill=tk.BOTH, expand=True)
+                        
+                        # 填充列表框
+                        for item in display_matches:
+                            listbox.insert(tk.END, item)
+                        
+                        # 绑定选择事件
+                        def on_select(event=None):
+                            if listbox.curselection():
+                                selected_item = listbox.get(listbox.curselection()[0])
+                                self.qth_updating = True
+                                self.qth_var.set(selected_item)
+                                self.qth_updating = False
+                                if hasattr(self, 'qth_dropdown') and self.qth_dropdown.winfo_exists():
+                                    self.qth_dropdown.destroy()
+                        
+                        listbox.bind('<Double-1>', on_select)
+                        listbox.bind('<Return>', on_select)
+                        
+                        # 点击其他地方关闭下拉列表
+                        def on_click_outside(event):
+                            if not hasattr(self, 'qth_dropdown') or not self.qth_dropdown.winfo_exists():
+                                return
+                            x_win, y_win = self.qth_dropdown.winfo_rootx(), self.qth_dropdown.winfo_rooty()
+                            width, height = self.qth_dropdown.winfo_width(), self.qth_dropdown.winfo_height()
+                            if not (x_win <= event.x_root <= x_win + width and y_win <= event.y_root <= y_win + height):
+                                self.qth_dropdown.destroy()
+                        
+                        self.root.bind('<Button-1>', on_click_outside)
+                        
+                    except Exception as e:
+                        # 出错时静默处理，避免影响用户体验
+                        print(f"QTH下拉列表创建错误: {str(e)}")
+            else:
+                # 没有匹配时显示更友好的提示
+                if not self.history_tooltip.cget("text").startswith("已加载历史记录"):
+                    self.history_tooltip.config(text="未找到匹配的城市，请尝试其他拼音或首字母")
+    
+    def on_access_method_change(self, *args):
+        """处理接入方式输入变化，实现数字自动转换为对应文本，不显示额外提示"""
+        # 如果是程序自动更新，不执行处理逻辑，防止循环
+        if self.updating_access_method:
+            return
+            
+        access_text = self.access_method_var.get().strip()
+        
+        # 获取当前台网类型
+        network_type = self.network_type_var.get()
+        
+        # 根据台网类型限制可输入的数字范围
+        valid_numbers = []
+        if network_type == "数字台网":
+            valid_numbers = ["1", "2", "3", "4"]
+        else:  # 模拟台网
+            valid_numbers = ["4", "5", "6", "7", "8", "9"]
+        
+        # 检查是否为数字且在有效范围内
+        if access_text in valid_numbers:
+            self.updating_access_method = True  # 设置标志防止循环
+            # 转换为对应的文本
+            self.access_method_var.set(self.access_method_map[access_text])
+            self.updating_access_method = False  # 重置标志
+        elif access_text and access_text.isdigit():
+            # 输入了数字但不在有效范围内，清空输入
+            self.updating_access_method = True
+            self.access_method_var.set("")
+            self.updating_access_method = False
+    
+    def on_equipment_change(self, *args):
+        """处理设备输入变化，实现数字输入2位后显示下拉列表供选择"""
+        # 防止循环调用
+        if hasattr(self, 'equipment_updating') and self.equipment_updating:
+            return
+        
+        # 如果已经存在下拉列表，先销毁它
+        if hasattr(self, 'equipment_dropdown') and self.equipment_dropdown.winfo_exists():
+            self.equipment_dropdown.destroy()
+        
+        equipment_text = self.equipment_var.get().strip()
+        
+        # 如果输入为空，不进行处理
+        if not equipment_text:
+            return
+        
+        # 检查是否至少有2位字符（包括字母和数字）
+        if len(equipment_text) >= 2:
+            try:
+                # 收集所有匹配的设备
+                all_matches = []
+                
+                # 1. 从call_sign_library表中查找匹配
+                self.cursor.execute("""
+                    SELECT DISTINCT equipment FROM call_sign_library 
+                    WHERE equipment LIKE ? OR equipment LIKE ? OR equipment LIKE ?
+                    ORDER BY equipment
+                """, (f"%{equipment_text}%", f"%{equipment_text}-%", f"%-{equipment_text}%"))
+                exact_matches = self.cursor.fetchall()
+                all_matches.extend([row[0] for row in exact_matches])
+                
+                # 2. 从walkie_talkies表中查找匹配
+                self.cursor.execute("""
+                    SELECT DISTINCT brand || '-' || model FROM walkie_talkies 
+                    WHERE model LIKE ?
+                    ORDER BY brand || '-' || model
+                """, (f"%{equipment_text}%",))
+                walkie_matches = self.cursor.fetchall()
+                all_matches.extend([row[0] for row in walkie_matches])
+                
+                # 去重
+                all_matches = list(set(all_matches))
+                all_matches.sort()
+                
+                # 如果有匹配结果，显示下拉列表
+                if all_matches:
+                    # 创建下拉列表窗口
+                    self.equipment_dropdown = tk.Toplevel(self.root)
+                    self.equipment_dropdown.overrideredirect(True)  # 无边框窗口
+                    
+                    # 获取设备输入框的位置，用于定位下拉列表
+                    x = self.equipment_entry.winfo_rootx()
+                    y = self.equipment_entry.winfo_rooty() + self.equipment_entry.winfo_height()
+                    self.equipment_dropdown.geometry(f"{self.equipment_entry.winfo_width()}x{min(200, len(all_matches) * 25)}+{x}+{y}")
+                    
+                    # 创建列表框
+                    listbox = tk.Listbox(self.equipment_dropdown, font=("SimHei", 10))
+                    listbox.pack(fill=tk.BOTH, expand=True)
+                    
+                    # 填充列表框
+                    for item in all_matches:
+                        listbox.insert(tk.END, item)
+                    
+                    # 绑定选择事件
+                    def on_select(event=None):
+                        if listbox.curselection():
+                            selected_item = listbox.get(listbox.curselection()[0])
+                            self.equipment_updating = True
+                            self.equipment_var.set(selected_item)
+                            self.equipment_updating = False
+                            self.equipment_dropdown.destroy()
+                    
+                    listbox.bind('<Double-1>', on_select)
+                    listbox.bind('<Return>', on_select)
+                    
+                    # 点击其他地方关闭下拉列表
+                    def on_click_outside(event):
+                        if not self.equipment_dropdown.winfo_exists():
+                            return
+                        x, y = self.equipment_dropdown.winfo_rootx(), self.equipment_dropdown.winfo_rooty()
+                        width, height = self.equipment_dropdown.winfo_width(), self.equipment_dropdown.winfo_height()
+                        if not (x <= event.x_root <= x + width and y <= event.y_root <= y + height):
+                            self.equipment_dropdown.destroy()
+                    
+                    self.root.bind('<Button-1>', on_click_outside)
+                    
+            except sqlite3.Error as e:
+                # 出错时静默处理，避免影响用户体验
+                print(f"设备匹配查询错误: {str(e)}")
+            finally:
+                # 确保标志被重置
+                if hasattr(self, 'equipment_updating'):
+                    self.equipment_updating = False
+        
+        # 非数字输入或未找到匹配时，不做处理
+        
+    def is_chinese(self, text):
+        """判断文本是否包含中文字符"""
+        return bool(re.search('[\u4e00-\u9fff]', text))
+    
+    def is_pinyin(self, text):
+        """判断文本是否为拼音或声母简写（仅包含字母和声调符号）"""
+        # 匹配完整拼音或声母简写（允许单个或多个字母）
+        return bool(re.fullmatch(r'[a-zA-Zāáǎàēéěèīíǐìōóǒòūúǔùǖǘǚǜü]+', text))
+    
+    def on_tree_select(self, event):
+        """当选择表格中的记录时，回填信息到输入框，包括功率和天馈参数信息"""
+        selected_item = self.tree.selection()
+        if selected_item:
+            item = self.tree.item(selected_item[0])
+            values = item['values']
+            if values:
+                # 回填呼号时确保是大写
+                self.call_sign_var.set(values[1].upper())
+                self.qth_var.set(values[2])        # QTH
+                self.equipment_var.set(values[3])  # 设备
+                self.power_var.set(values[4])      # 功率
+                # 对于历史数据，天馈参数可能不存在
+                if len(values) >= 6:
+                    self.antenna_var.set(values[5])  # 天馈参数
+                if len(values) >= 7:
+                    self.access_method_var.set(values[6])  # 接入方式
+    
+    def add_record(self):
+        # 获取输入值，确保呼号是大写
+        call_sign = self.call_sign_var.get().strip().upper()
+        qth = self.qth_var.get().strip()
+        equipment = self.equipment_var.get().strip()
+        power = self.power_var.get().strip()  # 获取功率值
+        antenna = self.antenna_var.get().strip()  # 获取天馈参数
+        access_method = self.access_method_var.get().strip()
+        main_control = self.operator_call_sign_var.get().strip()  # 获取主控呼号
+        station_network = self.station_name_var.get().strip()  # 获取台网点名
+        
+        # 验证输入
+        if not call_sign:
+            messagebox.showerror("错误", "呼号不能为空!")
+            self.call_sign_entry.focus()
+            return
+        
+        # 验证接入方式
+        if not access_method:
+            messagebox.showerror("错误", "接入方式不能为空!")
+            self.access_method_entry.focus()
+            return
+            
+        # 检查接入方式是否有效（是映射表中的值或数字）
+        valid_access = access_method in self.access_method_map.values() or access_method in self.access_method_map.keys()
+        if not valid_access:
+            messagebox.showerror("错误", "接入方式无效，请输入1、2或3")
+            self.access_method_entry.focus()
+            return
+        
+        # 功率验证（可选，仅允许数字和小数点）
+        if power and not re.fullmatch(r'^\d+(\.\d+)?$', power):
+            messagebox.showerror("错误", "功率请输入有效的数字!")
+            self.power_entry.focus()
+            return
+        
+        try:
+            # 确保存储的是转换后的接入方式文本
+            if access_method in self.access_method_map:
+                access_method_text = self.access_method_map[access_method]
+            else:
+                access_method_text = access_method
+            
+            # 先检查呼号是否已存在，存在则更新，不存在则插入，包含功率字段
+            self.cursor.execute('SELECT id FROM call_signs WHERE call_sign = ?', (call_sign,))
+            if self.cursor.fetchone():
+                # 更新现有记录，包含功率信息、主控、台网和天馈参数字段
+                self.cursor.execute('''
+                UPDATE call_signs 
+                SET qth = ?, equipment = ?, power = ?, antenna = ?, access_method = ?, main_control = ?, station_network = ?, last_updated = ?
+                WHERE call_sign = ?
+                ''', (qth, equipment, power, antenna, access_method_text, main_control, station_network, datetime.now(), call_sign))
+            else:
+                # 插入新记录，包含功率信息、主控、台网和天馈参数字段
+                self.cursor.execute('''
+                INSERT INTO call_signs 
+                (call_sign, qth, equipment, power, antenna, access_method, main_control, station_network, last_updated)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ''', (call_sign, qth, equipment, power, antenna, access_method_text, main_control, station_network, datetime.now()))
+            
+            # 获取当前时间，只显示时分秒（不显示日期）
+            confirm_time_full = datetime.now()  # 完整时间，用于数据库存储
+            confirm_time_display = confirm_time_full.strftime("%H:%M:%S")  # 仅时间，用于显示
+            
+            # 添加到记录列表，包含功率和天馈参数
+            record = (
+                self.current_rank,
+                call_sign,
+                qth,
+                equipment,
+                power,  # 功率信息
+                access_method_text,  # 存储转换后的文本
+                antenna,  # 天馈参数
+                confirm_time_display,
+                confirm_time_full.strftime("%Y-%m-%d %H:%M:%S")  # 完整时间，用于内部处理
+            )
+            self.records.append(record)
+            
+            # 添加到表格，使用前5列数据
+            # 注意：record的格式是(名次, 呼号, QTH, 设备, 功率, 接入方式, 天馈参数, 显示时间, 完整时间)
+            # 我们需要名次, 呼号, QTH, 设备, 接入方式
+            self.tree.insert("", tk.END, values=(record[0], record[1], record[2], record[3], record[5]), tags=('time_tag',))
+            
+            # 保存到数据库，包含功率和天馈参数
+            self.cursor.execute('''
+            INSERT INTO roll_call_records 
+            (rank, call_sign, qth, equipment, power, antenna, access_method, confirm_time)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ''', (self.current_rank, call_sign, qth, equipment, power, antenna, access_method_text, 
+                  confirm_time_full.strftime("%Y-%m-%d %H:%M:%S")))
+            
+            # 同步到call_sign_library表：如果呼号已存在则更新，不存在则插入
+            self.cursor.execute('''
+            INSERT OR REPLACE INTO call_sign_library 
+            (call_sign, qth, equipment, power, antenna)
+            VALUES (?, ?, ?, ?, ?)
+            ''', (call_sign, qth, equipment, power, antenna))
+            
+            # 同时写入到主控呼号的数据库中
+            operator_call_sign = self.operator_call_sign_var.get().strip()
+            if operator_call_sign:
+                try:
+                    db_filename = f"{operator_call_sign}.db"
+                    # 检查数据库文件是否存在
+                    if os.path.exists(db_filename):
+                        # 连接到主控呼号的数据库
+                        operator_conn = sqlite3.connect(db_filename)
+                        operator_cursor = operator_conn.cursor()
+                        
+                        # 写入或更新数据到主控呼号数据库的call_sign_library表
+                        operator_cursor.execute('''
+                        INSERT OR REPLACE INTO call_sign_library 
+                        (call_sign, qth, equipment, power, antenna)
+                        VALUES (?, ?, ?, ?, ?)
+                        ''', (call_sign, qth, equipment, power, antenna))
+                        
+                        # 提交并关闭连接
+                        operator_conn.commit()
+                        operator_conn.close()
+                except sqlite3.Error as e:
+                    # 主控数据库操作失败不应影响主功能，仅记录错误
+                    print(f"[警告] 写入上传数据库失败: {str(e)}")
+            
+            self.conn.commit()
+            
+            # 滚动到最后一行
+            self.tree.yview_moveto(1.0)
+            
+            # 清空输入框，准备下一次输入
+            self.call_sign_var.set("")
+            self.qth_var.set("")
+            self.equipment_var.set("")
+            self.power_var.set("")  # 清空功率输入框
+            self.antenna_var.set("")  # 清空天馈参数输入框
+            self.access_method_var.set("")  # 清空接入方式输入框
+            self.call_sign_entry.focus()
+            
+            # 更新当前名次
+            self.current_rank += 1
+            
+        except sqlite3.Error as e:
+            self.conn.rollback()
+            messagebox.showerror("数据库错误", f"添加记录失败: {str(e)}")
+    
+    def show_history(self):
+        """显示历史记录管理窗口，包含功率列"""
+        history_window = tk.Toplevel(self.root)
+        history_window.title("历史记录管理")
+        history_window.geometry("900x500")
+        history_window.transient(self.root)
+        history_window.grab_set()
+        
+        # 创建表格，包含功率列
+        columns = ("呼号", "QTH", "设备", "功率(W)", "接入方式", "最后更新")
+        tree = ttk.Treeview(history_window, columns=columns, show="headings")
+        
+        # 设置列宽和标题
+        column_widths = [120, 150, 120, 80, 120, 180]
+        for i, col in enumerate(columns):
+            tree.heading(col, text=col)
+            tree.column(col, width=column_widths[i], anchor=tk.CENTER)
+        
+        # 为历史记录中的时间列应用放大字体
+        tree.tag_configure('time_tag', font=("SimHei", 12, "bold"))
+        
+        # 添加滚动条
+        scrollbar_y = ttk.Scrollbar(history_window, orient=tk.VERTICAL, command=tree.yview)
+        scrollbar_x = ttk.Scrollbar(history_window, orient=tk.HORIZONTAL, command=tree.xview)
+        tree.configure(yscroll=scrollbar_y.set, xscroll=scrollbar_x.set)
+        
+        # 加载历史数据，包含功率信息
+        try:
+            self.cursor.execute('''
+            SELECT call_sign, qth, equipment, power, access_method, last_updated 
+            FROM call_signs 
+            ORDER BY last_updated DESC
+            ''')
+            
+            for row in self.cursor.fetchall():
+                # 确保呼号显示为大写
+                call_sign_upper = row[0].upper()
+                tree.insert("", tk.END, values=(call_sign_upper, row[1], row[2], row[3], row[4], row[5]), tags=('time_tag',))
+                
+        except sqlite3.Error as e:
+            messagebox.showerror("数据库错误", f"加载历史记录失败: {str(e)}")
+        
+        # 布局
+        tree.pack(side=tk.TOP, fill=tk.BOTH, expand=True, padx=10, pady=10)
+        scrollbar_y.pack(side=tk.RIGHT, fill=tk.Y)
+        scrollbar_x.pack(side=tk.BOTTOM, fill=tk.X)
+        
+        # 底部按钮
+        btn_frame = ttk.Frame(history_window)
+        btn_frame.pack(fill=tk.X, padx=10, pady=10)
+        
+        def delete_selected_history():
+            selected = tree.selection()
+            if not selected:
+                messagebox.showinfo("提示", "请先选择要删除的记录")
+                return
+                
+            if messagebox.askyesno("确认", f"确定要删除选中的{len(selected)}条记录吗？"):
+                try:
+                    for item in selected:
+                        call_sign = tree.item(item)['values'][0]
+                        self.cursor.execute(
+                            'DELETE FROM call_signs WHERE call_sign = ?', 
+                            (call_sign,)
+                        )
+                    self.conn.commit()
+                    # 刷新列表
+                    for item in selected:
+                        tree.delete(item)
+                    messagebox.showinfo("成功", "选中的历史记录已删除")
+                except sqlite3.Error as e:
+                    self.conn.rollback()
+                    messagebox.showerror("数据库错误", f"删除记录失败: {str(e)}")
+        
+        ttk.Button(btn_frame, text="删除选中", command=delete_selected_history).pack(side=tk.LEFT, padx=5)
+        ttk.Button(btn_frame, text="关闭", command=history_window.destroy).pack(side=tk.RIGHT, padx=5)
+    
+    def clear_history(self):
+        """清空历史记录数据"""
+        print("clear_history方法被调用")
+        
+        # 导入simpledialog用于密码输入
+        import tkinter.simpledialog
+        
+        # 请求用户输入密码
+        password = tkinter.simpledialog.askstring("密码验证", "请输入管理员密码以清空历史记录:", show="*")
+        
+        # 从数据库中获取管理员密码哈希值
+        try:
+            # 首先尝试获取password_hash列
+            try:
+                self.cursor.execute("SELECT password_hash FROM admin ORDER BY id DESC LIMIT 1")
+                result = self.cursor.fetchone()
+                if result and result[0]:
+                    # 计算输入密码的哈希值并与数据库中的进行比较
+                    input_password_hash = hashlib.sha256(password.encode()).hexdigest()
+                    if input_password_hash != result[0]:
+                        messagebox.showerror("密码错误", "密码不正确，无法清空历史记录！")
+                        return
+                else:
+                    # 如果password_hash为空或不存在，尝试使用password列（向后兼容）
+                    self.cursor.execute("SELECT password FROM admin ORDER BY id DESC LIMIT 1")
+                    result = self.cursor.fetchone()
+                    if not result or password != result[0]:
+                        messagebox.showerror("密码错误", "密码不正确，无法清空历史记录！")
+                        return
+            except sqlite3.OperationalError:
+                # 如果password_hash列不存在，尝试使用password列（向后兼容）
+                self.cursor.execute("SELECT password FROM admin ORDER BY id DESC LIMIT 1")
+                result = self.cursor.fetchone()
+                if not result or password != result[0]:
+                    messagebox.showerror("密码错误", "密码不正确，无法清空历史记录！")
+                    return
+        except sqlite3.Error as e:
+            messagebox.showerror("数据库错误", f"获取密码失败: {str(e)}")
+            return
+        
+        # 密码正确，显示确认对话框
+        if messagebox.askyesno("确认", "确定要清空所有历史信息吗？此操作不可恢复！"):
+            try:
+                print("执行DELETE FROM call_signs")
+                self.cursor.execute('DELETE FROM call_signs')
+                print("执行DELETE FROM roll_call_records")
+                self.cursor.execute('DELETE FROM roll_call_records')
+                print("执行commit")
+                self.conn.commit()
+                print("commit成功")
+                # 清空内存中的记录
+                self.records = []
+                # 重置当前名次
+                self.current_rank = 1
+                # 清空表格
+                for item in self.tree.get_children():
+                    self.tree.delete(item)
+                messagebox.showinfo("提示", "历史信息已清空")
+            except sqlite3.Error as e:
+                print(f"清空历史记录失败: {str(e)}")
+                self.conn.rollback()
+                messagebox.showerror("数据库错误", f"清空历史记录失败: {str(e)}")
+            except Exception as e:
+                print(f"发生未知错误: {str(e)}")
+                messagebox.showerror("错误", f"发生未知错误: {str(e)}")
+        
+    def delete_selected(self):
+        selected_item = self.tree.selection()
+        if not selected_item:
+            messagebox.showinfo("提示", "请先选择要删除的记录")
+            return
+            
+        try:
+            # 获取选中项的索引和完整时间（用于数据库操作）
+            index = self.tree.index(selected_item[0])
+            call_sign = self.records[index][1]
+            confirm_time_full = self.records[index][7]  # 使用存储的完整时间
+            
+            # 从数据和表格中删除
+            del self.records[index]
+            self.tree.delete(selected_item)
+            
+            # 从数据库删除
+            self.cursor.execute('''
+            DELETE FROM roll_call_records 
+            WHERE call_sign = ? AND confirm_time = ?
+            ''', (call_sign, confirm_time_full))
+            
+            self.conn.commit()
+            
+            # 更新所有记录的名次
+            self.update_ranks()
+            
+        except sqlite3.Error as e:
+            self.conn.rollback()
+            messagebox.showerror("数据库错误", f"删除记录失败: {str(e)}")
+        
+    def update_ranks(self):
+        # 清空表格
+        for item in self.tree.get_children():
+            self.tree.delete(item)
+        
+        # 更新内存中的记录名次，包含功率信息
+        self.current_rank = 1
+        for i, record in enumerate(self.records):
+            # 保留完整时间，只更新名次，并确保呼号是大写
+            # 更新后的记录，适应调整后的表格列顺序
+            updated_record = (
+                i + 1, 
+                record[1].upper(), 
+                record[2], 
+                record[3], 
+                record[4],  # 功率信息
+                record[5],  # 接入方式
+                record[6],  # 天馈参数
+                record[7]   # 完整时间（用于内部处理）
+            )
+            self.records[i] = updated_record
+            # 重新插入时使用前5列数据
+            self.tree.insert("", tk.END, values=(updated_record[0], updated_record[1], updated_record[2], updated_record[3], updated_record[5]), tags=('time_tag',))
+            
+            # 更新数据库中的名次
+            try:
+                self.cursor.execute('''
+                UPDATE roll_call_records 
+                SET rank = ? 
+                WHERE call_sign = ? AND confirm_time = ?
+                ''', (i + 1, record[1], record[7]))  # 使用完整时间进行匹配
+            except sqlite3.Error as e:
+                self.conn.rollback()
+                messagebox.showerror("数据库错误", f"更新名次失败: {str(e)}")
+                return
+        
+        self.conn.commit()
+        self.current_rank = len(self.records) + 1
+        
+    def export_records(self):
+        if not self.records:
+            messagebox.showinfo("提示", "没有记录可导出")
+            return
+            
+        # 获取台网点名，确保不为空
+        station_name = self.station_name_var.get().strip()
+        if not station_name:
+            messagebox.showwarning("提示", "请先输入台网点名")
+            self.station_name_entry.focus()
+            return
+            
+        # 生成默认文件名：日期+台网点名（过滤非法字符）
+        current_date = datetime.now().strftime("%Y%m%d")
+        # 过滤文件名中的非法字符
+        invalid_chars = '/\\:*?"<>|'
+        clean_station_name = ''.join([c for c in station_name if c not in invalid_chars])
+        default_filename = f"{current_date}_{clean_station_name}.pdf"
+        
+        # 询问保存路径，使用默认文件名，添加多种格式支持
+        file_path = filedialog.asksaveasfilename(
+            defaultextension=".pdf",
+            filetypes=[
+                ("PDF文件", "*.pdf"),
+                ("Word文档", "*.docx"),
+                ("CSV文件", "*.csv"),
+                ("JPEG图片", "*.jpg"),
+                ("所有文件", "*.*")
+            ],
+            title="保存表单",
+            initialfile=default_filename
+        )
+        
+        if not file_path:
+            return
+            
+        try:
+            # 获取文件扩展名并转为小写
+            _, file_ext = os.path.splitext(file_path)
+            file_ext = file_ext.lower()
+            
+            # 根据文件扩展名选择不同的导出方法
+            if file_ext == '.pdf':
+                self._export_to_pdf(file_path, station_name)
+            elif file_ext == '.docx':
+                self._export_to_docx(file_path, station_name)
+            elif file_ext == '.csv':
+                self._export_to_csv(file_path)
+            elif file_ext == '.jpg':
+                self._export_to_jpeg(file_path, station_name)
+            else:
+                # 默认使用PDF格式
+                self._export_to_pdf(file_path, station_name)
+            
+            messagebox.showinfo("成功", f"记录已导出到:\n{file_path}")
+        except Exception as e:
+            messagebox.showerror("错误", f"导出失败: {str(e)}")
+            
+    def _export_to_pdf(self, file_path, station_name):
+        """导出为PDF格式"""
+        # 注册中文字体，尝试多种可能的字体路径
+        font_loaded = False
+        font_names = ['SimHei', 'Microsoft YaHei', 'Arial Unicode MS', 'Heiti TC']
+        font_paths = ['SimHei.ttf', 'C:\\Windows\\Fonts\\simhei.ttf', '/Library/Fonts/SimHei.ttf', '/usr/share/fonts/truetype/wqy/wqy-microhei.ttc']
+        
+        # 尝试加载字体
+        for font_name in font_names:
+            for font_path in font_paths:
+                try:
+                    pdfmetrics.registerFont(TTFont(font_name, font_path))
+                    font_loaded = True
+                    break
+                except:
+                    continue
+            if font_loaded:
+                break
+        
+        if not font_loaded:
+            # 尝试使用默认字体
+            default_font = 'Helvetica'
+            font_name = default_font
+            messagebox.showwarning("警告", "无法加载中文字体，将使用默认字体。PDF中的中文可能无法正确显示。")
+        else:
+            # 关闭成功加载字体的提醒
+            pass
+
+        # 创建PDF文档
+        doc = SimpleDocTemplate(file_path, pagesize=letter)
+        elements = []
+        styles = getSampleStyleSheet()
+        
+        # 修改样式以支持中文
+        # 减小标题字体大小
+        styles['Heading1'].fontName = font_name
+        styles['Heading1'].fontSize = 10
+        styles['Normal'].fontName = font_name
+        
+        # 添加标题（包含主控呼号）
+        master_call_sign = self.operator_call_sign_var.get()
+        title_text = f"<b>     台网点名记录 - {station_name} (主控呼号: {master_call_sign})</b>"
+        title = Paragraph(title_text, styles['Heading1'])
+        # 确保标题居中显示
+        title.alignment = 1  # 0=左对齐, 1=居中, 2=右对齐
+        elements.append(title)
+        elements.append(Spacer(1, 12))
+        
+        # 添加日期（居中对齐）
+        date_text = Paragraph(f"点名日期: {datetime.now().strftime('%Y年%m月%d日')}", styles['Normal'])
+        # 设置日期居中对齐
+        date_text.alignment = 1  # 0=左对齐, 1=居中, 2=右对齐
+        elements.append(date_text)
+        elements.append(Spacer(1, 12))
+        
+        # 准备表格数据
+        data = [["名次", "呼号", "QTH", "设备", "功率(W)", "天馈参数", "接入方式", "确认时刻"]]  # 表头
+        # 添加记录数据 - 注意：在数据结构中，索引5是接入方式，索引6是天馈参数，需要交换
+        for rank, call_sign, qth, equip, power, method, antenna, time, _ in self.records:
+            data.append([rank, call_sign.upper(), qth, equip, power, antenna, method, time])
+        
+        # 创建表格
+        table = Table(data)
+
+        # 设置表格宽度为页面宽度的95%
+        table.width = doc.width * 0.95
+
+        # 应用表格样式
+        table_style = TableStyle([
+            ('BACKGROUND', (0, 0), (-1, 0), colors.grey),
+            ('TEXTCOLOR', (0, 0), (-1, 0), colors.whitesmoke),
+            ('ALIGN', (0, 0), (-1, -1), 'CENTER'),
+            ('FONTNAME', (0, 0), (-1, 0), font_name),
+            ('FONTNAME', (0, 1), (-1, -1), font_name),
+            # 加大表格数据字体大小
+            ('FONTSIZE', (0, 0), (-1, -1), 10),
+            ('BOTTOMPADDING', (0, 0), (-1, -1), 8),
+            ('BACKGROUND', (0, 1), (-1, -1), colors.beige),
+            ('GRID', (0, 0), (-1, -1), 1, colors.black)
+        ])
+        table.setStyle(table_style)
+        
+        # 添加表格到元素列表
+        elements.append(table)
+        
+        # 构建PDF
+        doc.build(elements)
+        
+    def _export_to_docx(self, file_path, station_name):
+        """导出为DOCX格式"""
+        # 创建一个新的Word文档
+        doc = docx.Document()
+        
+        # 添加标题
+        master_call_sign = self.operator_call_sign_var.get()
+        title = f"台网点名记录 - {station_name} (主控呼号: {master_call_sign})"
+        doc.add_heading(title, level=1)
+        
+        # 添加日期
+        date_text = f"点名日期: {datetime.now().strftime('%Y年%m月%d日')}"
+        doc.add_paragraph(date_text)
+        doc.add_paragraph()  # 添加空行
+        
+        # 创建表格
+        # 表头
+        headers = ["名次", "呼号", "QTH", "设备", "功率(W)", "天馈参数", "接入方式", "确认时刻"]
+        
+        # 创建表格，行数为记录数+1（表头），列数为表头长度
+        table = doc.add_table(rows=1, cols=len(headers))
+        table.style = 'Table Grid'  # 设置表格样式
+        
+        # 添加表头
+        hdr_cells = table.rows[0].cells
+        for i, header in enumerate(headers):
+            hdr_cells[i].text = header
+            hdr_cells[i].paragraphs[0].runs[0].bold = True  # 设置表头文字为粗体
+        
+        # 添加数据
+        for rank, call_sign, qth, equip, power, method, antenna, time, _ in self.records:
+            row_cells = table.add_row().cells
+            row_cells[0].text = str(rank)
+            row_cells[1].text = call_sign.upper()
+            row_cells[2].text = qth
+            row_cells[3].text = equip
+            row_cells[4].text = str(power)
+            row_cells[5].text = antenna  # 交换位置：天馈参数
+            row_cells[6].text = method   # 交换位置：接入方式
+            row_cells[7].text = time
+        
+        # 保存文档
+        doc.save(file_path)
+        
+    def _export_to_csv(self, file_path):
+        """导出为CSV格式"""
+        # 表头
+        headers = ["名次", "呼号", "QTH", "设备", "功率(W)", "天馈参数", "接入方式", "确认时刻"]
+        
+        # 写入CSV文件
+        with open(file_path, 'w', newline='', encoding='utf-8-sig') as csvfile:
+            writer = csv.writer(csvfile)
+            # 写入表头
+            writer.writerow(headers)
+            # 写入数据
+            for rank, call_sign, qth, equip, power, method, antenna, time, _ in self.records:
+                writer.writerow([rank, call_sign.upper(), qth, equip, power, antenna, method, time])
+                
+    def _export_to_jpeg(self, file_path, station_name):
+        """导出为JPEG格式"""
+        # 设置图片尺寸和边距
+        width = 1200
+        height = 800
+        margin = 50
+        
+        # 创建一个白色背景的图片
+        image = Image.new('RGB', (width, height), color='white')
+        draw = ImageDraw.Draw(image)
+        
+        # 尝试加载中文字体
+        font = None
+        try:
+            # 尝试使用系统中的中文字体
+            font_paths = ['C:\\Windows\\Fonts\\simhei.ttf', '/Library/Fonts/SimHei.ttf', '/usr/share/fonts/truetype/wqy/wqy-microhei.ttc']
+            for font_path in font_paths:
+                if os.path.exists(font_path):
+                    font = ImageFont.truetype(font_path, 20)
+                    break
+            
+            if font is None:
+                # 如果找不到中文字体，使用默认字体
+                font = ImageFont.load_default()
+        except:
+            # 发生异常时使用默认字体
+            font = ImageFont.load_default()
+        
+        # 添加标题
+        master_call_sign = self.operator_call_sign_var.get()
+        title = f"台网点名记录 - {station_name} (主控呼号: {master_call_sign})"
+        # 计算标题居中的位置
+        title_width = draw.textlength(title, font=font)
+        draw.text(((width - title_width) // 2, margin), title, fill='black', font=font)
+        
+        # 添加日期
+        date_text = f"点名日期: {datetime.now().strftime('%Y年%m月%d日')}"
+        date_width = draw.textlength(date_text, font=font)
+        draw.text(((width - date_width) // 2, margin + 40), date_text, fill='black', font=font)
+        
+        # 设置表格参数
+        table_top = margin + 100
+        # 表头
+        headers = ["名次", "呼号", "QTH", "设备", "功率(W)", "天馈参数", "接入方式", "确认时刻"]
+        # 列宽
+        col_widths = [60, 120, 150, 180, 80, 120, 120, 150]
+        
+        # 绘制表头
+        current_x = margin
+        for i, header in enumerate(headers):
+            # 绘制表头背景
+            draw.rectangle([current_x, table_top, current_x + col_widths[i], table_top + 30], fill='lightgrey')
+            # 绘制表头文字
+            header_width = draw.textlength(header, font=font)
+            draw.text((current_x + (col_widths[i] - header_width) // 2, table_top + 5), header, fill='black', font=font)
+            current_x += col_widths[i]
+        
+        # 绘制数据行
+        current_y = table_top + 30
+        for rank, call_sign, qth, equip, power, antenna, method, time, _ in self.records:
+            current_x = margin
+            row_data = [str(rank), call_sign.upper(), qth, equip, str(power), antenna, method, time]
+            
+            # 绘制行背景
+            if (current_y - table_top) // 30 % 2 == 1:  # 隔行变色
+                draw.rectangle([margin, current_y, width - margin, current_y + 30], fill='lightyellow')
+            
+            # 绘制行数据
+            for i, cell_data in enumerate(row_data):
+                # 绘制单元格边框
+                draw.rectangle([current_x, current_y, current_x + col_widths[i], current_y + 30], outline='black')
+                # 绘制单元格文字（需要考虑文字换行）
+                cell_width = col_widths[i] - 10  # 减去边距
+                words = cell_data.split(' ')
+                lines = []
+                current_line = ''
+                
+                for word in words:
+                    test_line = current_line + word + ' '
+                    if draw.textlength(test_line, font=font) <= cell_width:
+                        current_line = test_line
+                    else:
+                        if current_line:
+                            lines.append(current_line)
+                        current_line = word + ' '
+                if current_line:
+                    lines.append(current_line)
+                
+                # 计算文字居中的位置
+                line_height = 20  # 估计的行高
+                total_text_height = len(lines) * line_height
+                start_y = current_y + (30 - total_text_height) // 2
+                
+                for j, line in enumerate(lines):
+                    text_width = draw.textlength(line, font=font)
+                    draw.text((current_x + 5, start_y + j * line_height), line, fill='black', font=font)
+                
+                current_x += col_widths[i]
+            
+            current_y += 30
+            
+            # 如果超出图片高度，停止绘制
+            if current_y + 30 > height - margin:
+                break
+        
+        # 保存图片
+        image.save(file_path, 'JPEG')
+    
+    def search_roll_call_records(self):
+        """历史点名记录查询功能"""
+        search_window = tk.Toplevel(self.root)
+        search_window.title("历史点名记录查询")
+        search_window.geometry("1100x600")
+        search_window.transient(self.root)
+        search_window.grab_set()
+        
+        # 创建查询条件框架
+        criteria_frame = ttk.LabelFrame(search_window, text="查询条件", padding="10")
+        criteria_frame.pack(fill=tk.X, pady=5, padx=10)
+        
+        # 日期范围选择
+        ttk.Label(criteria_frame, text="日期范围:").grid(row=0, column=0, padx=5, pady=5, sticky=tk.W)
+        
+        # 开始日期
+        ttk.Label(criteria_frame, text="开始:").grid(row=0, column=1, padx=5, pady=5, sticky=tk.W)
+        self.start_date_var = tk.StringVar(value=datetime.now().strftime("%Y-%m-%d"))
+        self.start_date_entry = ttk.Entry(criteria_frame, textvariable=self.start_date_var, width=15)
+        self.start_date_entry.grid(row=0, column=2, padx=5, pady=5, sticky=tk.W)
+        
+        # 结束日期
+        ttk.Label(criteria_frame, text="结束:").grid(row=0, column=3, padx=5, pady=5, sticky=tk.W)
+        self.end_date_var = tk.StringVar(value=datetime.now().strftime("%Y-%m-%d"))
+        self.end_date_entry = ttk.Entry(criteria_frame, textvariable=self.end_date_var, width=15)
+        self.end_date_entry.grid(row=0, column=4, padx=5, pady=5, sticky=tk.W)
+        
+        # 台网或主控查询
+        ttk.Label(criteria_frame, text="台网或主控:").grid(row=0, column=5, padx=5, pady=5, sticky=tk.W)
+        self.call_sign_search_var = tk.StringVar()
+        self.call_sign_search_entry = ttk.Entry(criteria_frame, textvariable=self.call_sign_search_var, width=15)
+        self.call_sign_search_entry.grid(row=0, column=6, padx=5, pady=5, sticky=tk.W)
+        ttk.Label(criteria_frame, text="(支持模糊查询)").grid(row=0, column=7, padx=5, pady=5, sticky=tk.W)
+        
+        # 查询按钮
+        self.search_btn = ttk.Button(criteria_frame, text="查询", command=lambda: self.perform_search(tree))
+        self.search_btn.grid(row=0, column=8, padx=15, pady=5, sticky=tk.W)
+        
+        # 创建结果表格
+        result_frame = ttk.LabelFrame(search_window, text="查询结果", padding="10")
+        result_frame.pack(fill=tk.BOTH, expand=True, pady=5, padx=10)
+        
+        # 表格列定义
+        columns = ("序号", "名次", "呼号", "QTH", "设备", "功率(W)", "天馈参数", "接入方式", "主控呼号", "台网", "确认时间")
+        tree = ttk.Treeview(result_frame, columns=columns, show="headings")
+        
+        # 设置列宽和标题
+        column_widths = [60, 60, 120, 150, 120, 80, 120, 120, 120, 150, 180]
+        for i, col in enumerate(columns):
+            tree.heading(col, text=col)
+            tree.column(col, width=column_widths[i], anchor=tk.CENTER)
+        
+        # 添加滚动条
+        scrollbar_y = ttk.Scrollbar(result_frame, orient=tk.VERTICAL, command=tree.yview)
+        scrollbar_x = ttk.Scrollbar(result_frame, orient=tk.HORIZONTAL, command=tree.xview)
+        tree.configure(yscroll=scrollbar_y.set, xscroll=scrollbar_x.set)
+        
+        # 布局
+        tree.grid(row=0, column=0, sticky=tk.NSEW)
+        scrollbar_y.grid(row=0, column=1, sticky=tk.NS)
+        scrollbar_x.grid(row=1, column=0, sticky=tk.EW)
+        result_frame.rowconfigure(0, weight=1)
+        result_frame.columnconfigure(0, weight=1)
+        
+        # 底部按钮
+        btn_frame = ttk.Frame(search_window)
+        btn_frame.pack(fill=tk.X, padx=10, pady=10)
+        
+        # 导出按钮
+        export_btn = ttk.Button(btn_frame, text="导出查询记录", command=lambda: self.export_search_results(tree))
+        export_btn.pack(side=tk.LEFT, padx=5)
+        
+        # 关闭按钮
+        close_btn = ttk.Button(btn_frame, text="关闭", command=search_window.destroy)
+        close_btn.pack(side=tk.RIGHT, padx=5)
+        
+        # 执行初始查询
+        self.perform_search(tree)
+    
+    def perform_search(self, tree):
+        """执行历史点名记录查询"""
+        # 清空表格
+        for item in tree.get_children():
+            tree.delete(item)
+        
+        start_date = self.start_date_var.get().strip()
+        end_date = self.end_date_var.get().strip()
+        call_sign = self.call_sign_search_var.get().strip().upper()
+        
+        # 验证日期格式
+        date_pattern = r'^\d{4}-\d{2}-\d{2}$'
+        if not re.match(date_pattern, start_date) or not re.match(date_pattern, end_date):
+            messagebox.showerror("错误", "日期格式不正确，请使用YYYY-MM-DD格式")
+            return
+        
+        # 确保结束日期不早于开始日期
+        if start_date > end_date:
+            messagebox.showerror("错误", "结束日期不能早于开始日期")
+            return
+        
+        try:
+            # 构建查询条件，使用JOIN连接call_signs表获取主控和台网信息，添加天馈参数
+            query_parts = ["SELECT rc.id, rc.rank, rc.call_sign, rc.qth, rc.equipment, rc.power, rc.antenna, rc.access_method, cs.main_control, cs.station_network, rc.confirm_time FROM roll_call_records rc LEFT JOIN call_signs cs ON rc.call_sign = cs.call_sign WHERE 1=1"]
+            params = []
+            
+            # 添加日期范围条件
+            query_parts.append("AND DATE(rc.confirm_time) BETWEEN ? AND ?")
+            params.extend([start_date, end_date])
+            
+            # 添加台网或主控条件（如果有）
+            if call_sign:
+                query_parts.append("AND (rc.call_sign LIKE ? OR cs.main_control LIKE ? OR cs.station_network LIKE ?)")
+                params.extend([f"%{call_sign}%", f"%{call_sign}%", f"%{call_sign}%"])
+            
+            # 添加排序
+            query_parts.append("ORDER BY rc.confirm_time DESC, rc.rank ASC")
+            
+            # 执行查询
+            self.cursor.execute(' '.join(query_parts), params)
+            results = self.cursor.fetchall()
+            
+            # 填充表格，包含主控呼号和台网字段
+            for i, row in enumerate(results):
+                # 如果主控呼号、台网或天馈参数为空，显示空字符串
+                main_control = row[8] if row[8] is not None else ""
+                station_network = row[9] if row[9] is not None else ""
+                antenna = row[6] if row[6] is not None else ""
+                # 调整参数顺序，确保接入方式在前，天馈参数在后，与表格列顺序一致
+                tree.insert("", tk.END, values=(i+1, row[1], row[2].upper(), row[3], row[4], row[5], antenna, row[7], main_control, station_network, row[10]))
+                
+            # 默认全选所有记录
+            if len(results) > 0:
+                tree.selection_set(tree.get_children())
+                
+            # 显示查询结果数量
+            messagebox.showinfo("查询完成", f"共找到 {len(results)} 条记录")
+        except sqlite3.Error as e:
+            messagebox.showerror("数据库错误", f"查询失败: {str(e)}")
+    
+    def export_search_results(self, tree):
+        """导出查询结果"""
+        selected_items = tree.selection()
+        if not selected_items:
+            messagebox.showinfo("提示", "请先选择要导出的记录")
+            return
+        
+        # 获取选中记录
+        selected_records = []
+        main_control = ""
+        station_network = ""
+        
+        for item in selected_items:
+            values = tree.item(item)['values']
+            selected_records.append(values)
+            
+            # 提取主控呼号和台网信息（取第一条记录的值）
+            if not main_control and len(values) > 8:
+                main_control = values[8] if values[8] is not None else ""
+            if not station_network and len(values) > 9:
+                station_network = values[9] if values[9] is not None else ""
+        
+        # 生成默认文件名（增加时间字段）
+        current_datetime = datetime.now().strftime("%Y%m%d_%H%M%S")
+        default_filename = f"{current_datetime}_查询结果.pdf"
+        
+        # 询问保存路径，添加多种格式支持
+        file_path = filedialog.asksaveasfilename(
+            defaultextension=".pdf",
+            filetypes=[
+                ("PDF文件", "*.pdf"),
+                ("Word文档", "*.docx"),
+                ("CSV文件", "*.csv"),
+                ("JPEG图片", "*.jpg"),
+                ("所有文件", "*.*")
+            ],
+            title="保存查询结果",
+            initialfile=default_filename
+        )
+        
+        if not file_path:
+            return
+        
+        try:
+            # 获取文件扩展名并转为小写
+            _, file_ext = os.path.splitext(file_path)
+            file_ext = file_ext.lower()
+            
+            # 根据文件扩展名选择不同的导出方法
+            if file_ext == '.pdf':
+                self._export_search_to_pdf(file_path, main_control, station_network)
+            elif file_ext == '.docx':
+                self._export_search_to_docx(file_path, main_control, station_network)
+            elif file_ext == '.csv':
+                self._export_search_to_csv(file_path)
+            elif file_ext == '.jpg':
+                self._export_search_to_jpeg(file_path, main_control, station_network)
+            else:
+                # 默认使用PDF格式
+                self._export_search_to_pdf(file_path, main_control, station_network)
+            
+            messagebox.showinfo("成功", f"查询结果已导出到:\n{file_path}")
+        except Exception as e:
+            messagebox.showerror("错误", f"导出失败: {str(e)}")
+            
+    def _export_search_to_pdf(self, file_path, main_control, station_network):
+        """导出查询结果为PDF格式"""
+        # 注册中文字体
+        font_loaded = False
+        font_names = ['SimHei', 'Microsoft YaHei', 'Arial Unicode MS', 'Heiti TC']
+        font_paths = ['SimHei.ttf', 'C:\\Windows\\Fonts\\simhei.ttf', '/Library/Fonts/SimHei.ttf', '/usr/share/fonts/truetype/wqy/wqy-microhei.ttc']
+        
+        for font_name in font_names:
+            for font_path in font_paths:
+                try:
+                    pdfmetrics.registerFont(TTFont(font_name, font_path))
+                    font_loaded = True
+                    break
+                except:
+                    continue
+            if font_loaded:
+                break
+        
+        if not font_loaded:
+            font_name = 'Helvetica'
+            messagebox.showwarning("警告", "无法加载中文字体，将使用默认字体。PDF中的中文可能无法正确显示。")
+        
+        # 创建PDF文档
+        doc = SimpleDocTemplate(file_path, pagesize=letter)
+        elements = []
+        styles = getSampleStyleSheet()
+        
+        # 修改样式以支持中文
+        styles['Heading1'].fontName = font_name
+        styles['Heading1'].fontSize = 12
+        styles['Normal'].fontName = font_name
+        
+        # 添加标题
+        title_text = f"<b>     历史点名记录查询结果 ({self.start_date_var.get()} 至 {self.end_date_var.get()})</b>"
+        title = Paragraph(title_text, styles['Heading1'])
+        title.alignment = 1  # 居中
+        elements.append(title)
+        elements.append(Spacer(1, 12))
+        
+        # 添加导出日期
+        date_text = Paragraph(f"导出日期: {datetime.now().strftime('%Y年%m月%d日 %H:%M:%S')}", styles['Normal'])
+        date_text.alignment = 1  # 居中
+        elements.append(date_text)
+        elements.append(Spacer(1, 12))
+        
+        # 添加主控呼号和台网信息到标题区域
+        if main_control or station_network:
+            info_text = """<b>查询条件信息：</b><br/>%s%s""" % (
+                f"主控呼号: {main_control}<br/>" if main_control else "",
+                f"台网: {station_network}" if station_network else ""
+            )
+            info = Paragraph(info_text, styles['Normal'])
+            info.alignment = 1  # 居中
+            elements.append(info)
+            elements.append(Spacer(1, 12))
+        
+        # 准备表格数据 - 移除表格中的主控呼号和台网字段，并格式化确认时间到秒级
+        data = [["序号", "名次", "呼号", "QTH", "设备", "功率(W)", "天馈参数", "接入方式", "确认时间"]]
+        for record in selected_records:
+            # 移除主控呼号和台网字段（索引8和9），保留确认时间（索引10）
+            if len(record) > 10:
+                # 获取确认时间并格式化到秒级
+                confirm_time = record[10]
+                # 处理字符串类型的时间（如果包含毫秒）
+                if isinstance(confirm_time, str) and '.' in confirm_time:
+                    # 只保留秒级精度
+                    confirm_time = confirm_time.split('.')[0]
+                # 注意：在数据结构中，索引5是接入方式，索引6是天馈参数，需要交换
+                simplified_record = [record[0], record[1], record[2], record[3], record[4], record[6], record[5], confirm_time]
+            else:
+                simplified_record = record
+            data.append(simplified_record)
+        
+        # 创建表格
+        table = Table(data)
+        table.width = doc.width * 0.95
+        
+        # 应用表格样式
+        table_style = TableStyle([
+            ('BACKGROUND', (0, 0), (-1, 0), colors.grey),
+            ('TEXTCOLOR', (0, 0), (-1, 0), colors.whitesmoke),
+            ('ALIGN', (0, 0), (-1, -1), 'CENTER'),
+            ('FONTNAME', (0, 0), (-1, 0), font_name),
+            ('FONTNAME', (0, 1), (-1, -1), font_name),
+            ('FONTSIZE', (0, 0), (-1, -1), 10),
+            ('BOTTOMPADDING', (0, 0), (-1, -1), 8),
+            ('BACKGROUND', (0, 1), (-1, -1), colors.beige),
+            ('GRID', (0, 0), (-1, -1), 1, colors.black)
+        ])
+        table.setStyle(table_style)
+        
+        # 添加表格到元素列表
+        elements.append(table)
+        
+        # 构建PDF
+        doc.build(elements)
+        
+    def _export_search_to_docx(self, file_path, main_control, station_network):
+        """导出查询结果为DOCX格式"""
+        # 创建一个新的Word文档
+        doc = docx.Document()
+        
+        # 添加标题
+        title = f"历史点名记录查询结果 ({self.start_date_var.get()} 至 {self.end_date_var.get()})"
+        doc.add_heading(title, level=1)
+        
+        # 添加导出日期
+        date_text = f"导出日期: {datetime.now().strftime('%Y年%m月%d日 %H:%M:%S')}"
+        doc.add_paragraph(date_text)
+        
+        # 添加主控呼号和台网信息
+        if main_control or station_network:
+            info_text = "查询条件信息：\n"
+            if main_control:
+                info_text += f"主控呼号: {main_control}\n"
+            if station_network:
+                info_text += f"台网: {station_network}\n"
+            doc.add_paragraph(info_text)
+        
+        doc.add_paragraph()  # 添加空行
+        
+        # 创建表格
+        # 表头
+        headers = ["序号", "名次", "呼号", "QTH", "设备", "功率(W)", "天馈参数", "接入方式", "确认时间"]
+        
+        # 创建表格，行数为记录数+1（表头），列数为表头长度
+        table = doc.add_table(rows=1, cols=len(headers))
+        table.style = 'Table Grid'  # 设置表格样式
+        
+        # 添加表头
+        hdr_cells = table.rows[0].cells
+        for i, header in enumerate(headers):
+            hdr_cells[i].text = header
+            hdr_cells[i].paragraphs[0].runs[0].bold = True  # 设置表头文字为粗体
+        
+        # 添加数据
+        for record in selected_records:
+            # 移除主控呼号和台网字段（索引8和9），保留确认时间（索引10）
+            if len(record) > 10:
+                # 获取确认时间并格式化到秒级
+                confirm_time = record[10]
+                # 处理字符串类型的时间（如果包含毫秒）
+                if isinstance(confirm_time, str) and '.' in confirm_time:
+                    # 只保留秒级精度
+                    confirm_time = confirm_time.split('.')[0]
+                # 注意：在数据结构中，索引5是接入方式，索引6是天馈参数，需要交换
+                simplified_record = [record[0], record[1], record[2], record[3], record[4], record[6], record[5], confirm_time]
+            else:
+                simplified_record = record
+            
+            # 添加数据行
+            row_cells = table.add_row().cells
+            for i, cell_data in enumerate(simplified_record):
+                if i < len(row_cells):
+                    row_cells[i].text = str(cell_data) if cell_data is not None else ""
+        
+        # 保存文档
+        doc.save(file_path)
+        
+    def _export_search_to_csv(self, file_path):
+        """导出查询结果为CSV格式"""
+        # 表头
+        headers = ["序号", "名次", "呼号", "QTH", "设备", "功率(W)", "天馈参数", "接入方式", "确认时间"]
+        
+        # 写入CSV文件
+        with open(file_path, 'w', newline='', encoding='utf-8-sig') as csvfile:
+            writer = csv.writer(csvfile)
+            # 写入表头
+            writer.writerow(headers)
+            # 写入数据
+            for record in selected_records:
+                # 移除主控呼号和台网字段（索引8和9），保留确认时间（索引10）
+                if len(record) > 10:
+                    # 获取确认时间并格式化到秒级
+                    confirm_time = record[10]
+                    # 处理字符串类型的时间（如果包含毫秒）
+                    if isinstance(confirm_time, str) and '.' in confirm_time:
+                        # 只保留秒级精度
+                        confirm_time = confirm_time.split('.')[0]
+                    # 注意：在数据结构中，索引5是接入方式，索引6是天馈参数，需要交换
+                    simplified_record = [record[0], record[1], record[2], record[3], record[4], record[6], record[5], confirm_time]
+                else:
+                    simplified_record = record
+                
+                # 写入数据行
+                writer.writerow([str(cell) if cell is not None else "" for cell in simplified_record])
+                
+    def _export_search_to_jpeg(self, file_path, main_control, station_network):
+        """导出查询结果为JPEG格式"""
+        # 设置图片尺寸和边距
+        width = 1400
+        height = 900
+        margin = 50
+        
+        # 创建一个白色背景的图片
+        image = Image.new('RGB', (width, height), color='white')
+        draw = ImageDraw.Draw(image)
+        
+        # 尝试加载中文字体
+        font = None
+        try:
+            # 尝试使用系统中的中文字体
+            font_paths = ['C:\\Windows\\Fonts\\simhei.ttf', '/Library/Fonts/SimHei.ttf', '/usr/share/fonts/truetype/wqy/wqy-microhei.ttc']
+            for font_path in font_paths:
+                if os.path.exists(font_path):
+                    font = ImageFont.truetype(font_path, 20)
+                    break
+            
+            if font is None:
+                # 如果找不到中文字体，使用默认字体
+                font = ImageFont.load_default()
+        except:
+            # 发生异常时使用默认字体
+            font = ImageFont.load_default()
+        
+        # 添加标题
+        title = f"历史点名记录查询结果 ({self.start_date_var.get()} 至 {self.end_date_var.get()})"
+        # 计算标题居中的位置
+        title_width = draw.textlength(title, font=font)
+        draw.text(((width - title_width) // 2, margin), title, fill='black', font=font)
+        
+        # 添加导出日期
+        date_text = f"导出日期: {datetime.now().strftime('%Y年%m月%d日 %H:%M:%S')}"
+        date_width = draw.textlength(date_text, font=font)
+        draw.text(((width - date_width) // 2, margin + 40), date_text, fill='black', font=font)
+        
+        # 添加主控呼号和台网信息
+        info_y = margin + 80
+        if main_control:
+            main_control_text = f"主控呼号: {main_control}"
+            main_control_width = draw.textlength(main_control_text, font=font)
+            draw.text(((width - main_control_width) // 2, info_y), main_control_text, fill='black', font=font)
+            info_y += 30
+        if station_network:
+            station_network_text = f"台网: {station_network}"
+            station_network_width = draw.textlength(station_network_text, font=font)
+            draw.text(((width - station_network_width) // 2, info_y), station_network_text, fill='black', font=font)
+            info_y += 30
+        
+        # 设置表格参数
+        table_top = info_y + 20
+        # 表头
+        headers = ["序号", "名次", "呼号", "QTH", "设备", "功率(W)", "天馈参数", "接入方式", "确认时间"]
+        # 列宽
+        col_widths = [60, 60, 120, 150, 120, 80, 120, 120, 150]
+        
+        # 绘制表头
+        current_x = margin
+        for i, header in enumerate(headers):
+            # 绘制表头背景
+            draw.rectangle([current_x, table_top, current_x + col_widths[i], table_top + 30], fill='lightgrey')
+            # 绘制表头文字
+            header_width = draw.textlength(header, font=font)
+            draw.text((current_x + (col_widths[i] - header_width) // 2, table_top + 5), header, fill='black', font=font)
+            current_x += col_widths[i]
+        
+        # 绘制数据行
+        current_y = table_top + 30
+        for record in selected_records:
+            # 处理记录数据
+            if len(record) > 10:
+                # 获取确认时间并格式化到秒级
+                confirm_time = record[10]
+                # 处理字符串类型的时间（如果包含毫秒）
+                if isinstance(confirm_time, str) and '.' in confirm_time:
+                    # 只保留秒级精度
+                    confirm_time = confirm_time.split('.')[0]
+                # 注意：在数据结构中，索引5是接入方式，索引6是天馈参数，需要交换
+                simplified_record = [record[0], record[1], record[2], record[3], record[4], record[6], record[5], confirm_time]
+            else:
+                simplified_record = record
+            
+            current_x = margin
+            
+            # 绘制行背景
+            if (current_y - table_top) // 30 % 2 == 1:  # 隔行变色
+                draw.rectangle([margin, current_y, width - margin, current_y + 30], fill='lightyellow')
+            
+            # 绘制行数据
+            for i, cell_data in enumerate(simplified_record):
+                if i >= len(col_widths):  # 防止索引越界
+                    continue
+                
+                # 绘制单元格边框
+                draw.rectangle([current_x, current_y, current_x + col_widths[i], current_y + 30], outline='black')
+                
+                # 处理单元格数据
+                cell_text = str(cell_data) if cell_data is not None else ""
+                
+                # 绘制单元格文字（需要考虑文字换行）
+                cell_width = col_widths[i] - 10  # 减去边距
+                words = cell_text.split(' ')
+                lines = []
+                current_line = ''
+                
+                for word in words:
+                    test_line = current_line + word + ' '
+                    if draw.textlength(test_line, font=font) <= cell_width:
+                        current_line = test_line
+                    else:
+                        if current_line:
+                            lines.append(current_line)
+                        current_line = word + ' '
+                if current_line:
+                    lines.append(current_line)
+                
+                # 计算文字居中的位置
+                line_height = 20  # 估计的行高
+                total_text_height = len(lines) * line_height
+                start_y = current_y + (30 - total_text_height) // 2
+                
+                for j, line in enumerate(lines):
+                    text_width = draw.textlength(line, font=font)
+                    draw.text((current_x + 5, start_y + j * line_height), line, fill='black', font=font)
+                
+                current_x += col_widths[i]
+            
+            current_y += 30
+            
+            # 如果超出图片高度，停止绘制
+            if current_y + 30 > height - margin:
+                break
+        
+        # 保存图片
+        image.save(file_path, 'JPEG')
+    
+    def create_menu(self):
+        """创建应用程序菜单"""
+        # 创建菜单栏
+        menubar = tk.Menu(self.root)
+        
+        # 创建设置菜单
+        settings_menu = tk.Menu(menubar, tearoff=0)
+        settings_menu.add_command(label="数据同步配置", command=show_api_config_dialog)
+        
+        # 添加设置菜单到菜单栏
+        menubar.add_cascade(label="设置", menu=settings_menu)
+        
+        # 设置窗口的菜单栏
+        self.root.config(menu=menubar)
+        
+    
+    def on_window_close(self):
+        """处理窗口关闭按钮点击事件，显示提示信息"""
+        messagebox.showinfo("提示", "退出请点下面的结束按钮退出")
+        
+    def on_exit(self):
+        """退出程序时检查是否已生成表单，并关闭数据库连接和窗口"""
+        # 询问用户是否已生成表单
+        result = messagebox.askyesno("确认退出", "是否已经生成表单？\n点击'是'将关闭程序，点击'否'将返回程序。")
+        
+        if result:  # 用户确认已生成表单
+            # 创建倒计时上传窗口
+            self.show_exit_countdown()
+        # 如果用户点击"否"，则不执行任何操作，返回程序
+            
+    def show_exit_countdown(self):
+        """显示退出倒计时窗口，并在倒计时期间上传主控呼号数据库"""
+        # 创建倒计时窗口
+        countdown_window = tk.Toplevel(self.root)
+        countdown_window.title("程序退出中")
+        countdown_window.geometry("400x200")
+        countdown_window.resizable(False, False)
+        countdown_window.configure(bg="#f0f0f0")
+        
+        # 窗口居中显示
+        countdown_window.update_idletasks()
+        width = countdown_window.winfo_width()
+        height = countdown_window.winfo_height()
+        x = (countdown_window.winfo_screenwidth() // 2) - (width // 2)
+        y = (countdown_window.winfo_screenheight() // 2) - (height // 2)
+        countdown_window.geometry('{}x{}+{}+{}'.format(width, height, x, y))
+        
+        # 检查是否设置了主控呼号
+        operator_call_sign = self.operator_call_sign_var.get().strip()
+        if operator_call_sign:
+            # 如果设置了主控呼号，显示上传提示
+            message_text = "正在上传主控呼号数据库，请稍候..."
+        else:
+            # 如果未设置主控呼号，显示无需上传提示
+            message_text = "未设置主控呼号，无需上传，请等待关闭程序"
+        
+        # 添加提示标签
+        ttk.Label(countdown_window, text=message_text, 
+                  font=("SimHei", 12)).pack(pady=30)
+        
+        # 添加倒计时标签
+        countdown_var = tk.StringVar(value="倒计时: 5 秒")
+        countdown_label = ttk.Label(countdown_window, textvariable=countdown_var, 
+                                  font=("SimHei", 14, "bold"))
+        countdown_label.pack(pady=10)
+        
+        # 禁用关闭按钮
+        countdown_window.protocol("WM_DELETE_WINDOW", lambda: None)
+        
+        # 初始化倒计时
+        countdown_seconds = 5
+        upload_started = False
+        
+        def update_countdown():
+            nonlocal countdown_seconds, upload_started
+            
+            # 开始上传数据库（只在第一次执行时上传）
+            if not upload_started:
+                upload_started = True
+                self.upload_call_sign_database_during_exit()
+            
+            countdown_seconds -= 1
+            countdown_var.set(f"倒计时: {countdown_seconds} 秒")
+            
+            if countdown_seconds > 0:
+                countdown_window.after(1000, update_countdown)
+            else:
+                # 倒计时结束，关闭程序
+                try:
+                    # 关闭数据库连接
+                    self.conn.close()
+                except sqlite3.Error:
+                    pass
+                
+                # 关闭窗口
+                countdown_window.destroy()
+                self.root.destroy()
+                
+                # 终止程序
+                self.root.quit()
+        
+        # 开始倒计时
+        countdown_window.after(1000, update_countdown)
+        
+    def upload_call_sign_database_during_exit(self):
+        """在退出时上传主控呼号数据库到服务器"""
+        try:
+            # 获取当前主控呼号
+            operator_call_sign = self.operator_call_sign_var.get().strip().upper()
+            if not operator_call_sign:
+                print("未设置主控呼号，无法上传数据库")
+                return
+            
+            # 主控呼号数据库路径
+            db_filename = f"{operator_call_sign}.db"
+            
+            # 检查数据库文件是否存在
+            if not os.path.exists(db_filename):
+                print(f"主控呼号数据库文件 {db_filename} 不存在，无法上传")
+                return
+            
+            # 准备上传数据
+            files = {'file': open(db_filename, 'rb')}
+            # 添加管理员密码（与专用上传工具保持一致）
+            data = {
+                'upload_time': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+                'operator_call_sign': operator_call_sign,
+                'admin_password': 'admin123'  # 默认密码
+            }
+            
+            # 发送请求上传数据库（使用已验证的接口）
+            response = requests.post(f"{API_BASE_URL}/api/upload_call_sign_library", 
+                                    files=files, data=data, timeout=30)
+            
+            # 关闭文件
+            files['file'].close()
+            
+            if response.status_code == 200:
+                result = response.json()
+                if result.get('success'):
+                    print(f"数据库上传成功: 添加 {result.get('records_added', 0)} 条记录, 更新 {result.get('records_updated', 0)} 条记录")
+                else:
+                    print(f"数据库上传失败: {result.get('error', '未知错误')}")
+            elif response.status_code == 401:
+                print("数据库上传失败: 管理员密码错误，无权上传文件")
+            elif response.status_code == 400:
+                print("数据库上传失败: 请求参数错误，请检查文件格式")
+            else:
+                print(f"数据库上传失败: 服务器返回错误状态码 {response.status_code}")
+        except Exception as e:
+            print(f"上传数据库时发生错误: {str(e)}")
+
+
+def show_agreement_dialog():
+    """显示共享协议确认窗口"""
+    # 检查配置文件中是否已勾选"下次不提醒"
+    config = configparser.ConfigParser()
+    config_file = "app_config.ini"
+    skip_agreement = False
+    
+    if os.path.exists(config_file):
+        config.read(config_file, encoding='utf-8')
+        if "Settings" in config and "skip_agreement" in config["Settings"]:
+            skip_agreement = config["Settings"]["skip_agreement"].lower() == "true"
+    
+    if skip_agreement:
+        return True
+    
+    # 创建确认窗口
+    agreement_window = tk.Toplevel()
+    agreement_window.title("用户协议确认")
+    agreement_window.geometry("500x300")
+    agreement_window.resizable(False, False)
+    agreement_window.transient()  # 设置为主窗口的子窗口
+    agreement_window.grab_set()  # 模态窗口，阻止操作主窗口
+    agreement_window.configure(bg="#f0f0f0")
+    
+    # 创建内容框架
+    content_frame = ttk.Frame(agreement_window, padding=20)
+    content_frame.pack(fill=tk.BOTH, expand=True)
+    
+    # 添加协议文本
+    agreement_text = """本系统为共享点名系统，点名的输入信息将联网同步给所有使用这个软件的主控，形成共有资源其他主控可以调用，
+
+如果您同意这样的共享协议请点击同意，否则点击取消退出。"""
+    
+    text_label = ttk.Label(
+        content_frame, 
+        text=agreement_text, 
+        font=("SimHei", 11),
+        wraplength=450, 
+        justify=tk.LEFT
+    )
+    text_label.pack(pady=20)
+    
+    # 添加下次不提醒复选框
+    skip_var = tk.BooleanVar()
+    skip_checkbutton = ttk.Checkbutton(
+        content_frame, 
+        text="下次不提醒", 
+        variable=skip_var, 
+        onvalue=True, 
+        offvalue=False
+    )
+    skip_checkbutton.pack(pady=10)
+    
+    # 保存用户选择的状态变量
+    user_agreed = [False]  # 使用列表作为可变对象
+    
+    # 同意按钮回调函数
+    def on_agree():
+        user_agreed[0] = True
+        
+        # 如果勾选了下次不提醒，保存设置
+        if skip_var.get():
+            config["Settings"] = {"skip_agreement": "True"}
+            with open(config_file, "w") as f:
+                config.write(f)
+        
+        agreement_window.destroy()
+    
+    # 取消按钮回调函数
+    def on_cancel():
+        user_agreed[0] = False
+        agreement_window.destroy()
+    
+    # 创建按钮框架
+    button_frame = ttk.Frame(content_frame)
+    button_frame.pack(side=tk.BOTTOM, pady=20)
+    
+    # 添加同意和取消按钮
+    agree_button = ttk.Button(button_frame, text="同意", command=on_agree, width=15)
+    agree_button.pack(side=tk.LEFT, padx=10)
+    
+    cancel_button = ttk.Button(button_frame, text="取消", command=on_cancel, width=15)
+    cancel_button.pack(side=tk.LEFT, padx=10)
+    
+    # 窗口居中显示
+    agreement_window.update_idletasks()
+    width = agreement_window.winfo_width()
+    height = agreement_window.winfo_height()
+    x = (agreement_window.winfo_screenwidth() // 2) - (width // 2)
+    y = (agreement_window.winfo_screenheight() // 2) - (height // 2)
+    agreement_window.geometry('{}x{}+{}+{}'.format(width, height, x, y))
+    
+    # 等待窗口关闭
+    agreement_window.wait_window()
+    
+    return user_agreed[0]
+
+
+def test_api_connection(api_url):
+    """测试API连接是否正常
+    返回元组: (是否成功, 错误信息或成功信息)
+    """
+    try:
+        # 构建测试URL
+        test_url = f"{api_url}/api/test_connection"
+        
+        # 发送测试请求，设置较短的超时时间
+        response = requests.get(test_url, timeout=5)
+        
+        if response.status_code == 200:
+            try:
+                data = response.json()
+                if data.get('success'):
+                    return True, f"API连接成功，服务器版本: {data.get('version', '未知')}"
+                else:
+                    return False, f"API连接成功，但返回错误: {data.get('error', '未知错误')}"
+            except ValueError:
+                return False, "API返回数据格式错误，无法解析JSON"
+        elif response.status_code == 404:
+            return False, f"API连接失败，服务器返回404错误 (资源未找到)"
+        else:
+            return False, f"API连接失败，服务器返回状态码: {response.status_code}"
+    except requests.exceptions.ConnectionError:
+        return False, f"无法连接到服务器，请检查网络连接或URL是否正确"
+    except requests.exceptions.Timeout:
+        return False, "API连接超时，请检查网络连接"
+    except Exception as e:
+        return False, f"API连接时发生未知错误: {str(e)}"
+
+
+def save_api_base_url(api_url):
+    """保存API基础URL到配置文件"""
+    config = configparser.ConfigParser()
+    config_file = "app_config.ini"
+    
+    # 读取现有配置
+    if os.path.exists(config_file):
+        config.read(config_file, encoding='utf-8')
+    
+    # 确保Settings节存在
+    if "Settings" not in config:
+        config["Settings"] = {}
+    
+    # 更新API URL
+    config["Settings"]["api_base_url"] = api_url
+    
+    # 保存配置
+    with open(config_file, "w") as f:
+        config.write(f)
+
+
+def read_sync_config():
+    """读取配置文件中的数据同步设置"""
+    config = configparser.ConfigParser()
+    config_file = "app_config.ini"
+    sync_enabled = True
+    auto_sync = True
+    sync_interval = 3600  # 默认1小时
+    
+    if os.path.exists(config_file):
+        config.read(config_file, encoding='utf-8')
+        if "Settings" in config:
+            # 检查是否启用数据同步
+            if "sync_data" in config["Settings"]:
+                sync_enabled = config["Settings"]["sync_data"].lower() == "true"
+            # 检查是否自动同步
+            if "auto_sync" in config["Settings"]:
+                auto_sync = config["Settings"]["auto_sync"].lower() == "true"
+            # 检查同步间隔
+            if "sync_interval" in config["Settings"]:
+                try:
+                    sync_interval = int(config["Settings"]["sync_interval"])
+                except ValueError:
+                    pass
+    
+    return {
+        "sync_enabled": sync_enabled,
+        "auto_sync": auto_sync,
+        "sync_interval": sync_interval
+    }
+def get_local_database_version():
+    """获取本地数据库的版本信息（最后更新时间）"""
+    try:
+        # 连接本地数据库
+        local_conn = sqlite3.connect('call_sign_history.db')
+        local_cursor = local_conn.cursor()
+        
+        # 检查call_sign_library表是否存在
+        local_cursor.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='call_sign_library'"
+        )
+        table_exists = local_cursor.fetchone()
+        
+        if table_exists:
+            # 尝试获取表中最后更新的记录（如果有的话）
+            local_cursor.execute("SELECT MAX(call_sign) FROM call_sign_library")
+            max_call_sign = local_cursor.fetchone()[0]
+            
+            # 如果本地没有记录，返回空字符串
+            if not max_call_sign:
+                local_conn.close()
+                return ""
+            
+            # 使用最后一个呼号的哈希值作为版本标识
+            # 这不是完美的解决方案，但可以在没有last_updated字段的情况下简单判断
+            version_hash = hashlib.md5(max_call_sign.encode()).hexdigest()
+            
+            # 读取本地保存的版本文件
+            version_file = "database_version.txt"
+            if os.path.exists(version_file):
+                with open(version_file, 'r') as f:
+                    saved_version = f.read().strip()
+                    if saved_version:
+                        local_conn.close()
+                        return saved_version
+            
+            # 如果没有保存的版本文件，返回哈希值
+            local_conn.close()
+            return version_hash
+        else:
+            # 如果表不存在，返回空字符串
+            local_conn.close()
+            return ""
+    except Exception as e:
+        print(f"获取本地数据库版本时发生错误: {str(e)}")
+        return ""
+
+def save_database_version(version):
+    """保存数据库版本信息到本地文件"""
+    try:
+        version_file = "database_version.txt"
+        with open(version_file, 'w') as f:
+            f.write(version)
+    except Exception as e:
+        print(f"保存数据库版本时发生错误: {str(e)}")
+
+def check_database_update_needed():
+    """检查是否需要更新数据库
+    比较本地数据库版本和服务器数据库版本，返回是否需要更新
+    """
+    try:
+        # 获取本地数据库版本
+        local_version = get_local_database_version()
+        
+        # 如果本地没有数据库或版本信息，需要更新
+        if not local_version:
+            return True
+        
+        # 发送请求获取服务器数据库版本
+        response = requests.get(f"{API_BASE_URL}/api/get_database_version", timeout=5)
+        
+        if response.status_code == 200:
+            server_data = response.json()
+            server_version = server_data.get('last_updated', '')
+            
+            # 如果服务器版本为空，认为需要更新
+            if not server_version:
+                return True
+            
+            # 比较版本信息
+            # 注意：这里的比较逻辑可能需要根据实际情况调整
+            # 当前实现是基于最后更新时间字符串的直接比较
+            if server_version != local_version:
+                # 版本不同，需要更新
+                return True
+            else:
+                # 版本相同，不需要更新
+                print("数据库版本与服务器一致，无需更新")
+                return False
+        else:
+            print(f"获取服务器数据库版本失败: 状态码 {response.status_code}")
+            # 获取失败时，默认需要更新
+            return True
+    except requests.exceptions.Timeout:
+        print("获取服务器数据库版本超时")
+        # 超时情况下，默认需要更新
+        return True
+    except Exception as e:
+        print(f"检查数据库更新时发生错误: {str(e)}")
+        # 发生异常时，默认需要更新
+        return True
+
+
+def show_api_config_dialog():
+    """显示API配置对话框，允许用户测试和修改API URL"""
+    # 创建配置窗口
+    config_window = tk.Toplevel()
+    config_window.title("数据同步配置")
+    config_window.geometry("500x350")
+    config_window.resizable(False, False)
+    config_window.configure(bg="#f0f0f0")
+    
+    # 窗口居中显示
+    config_window.update_idletasks()
+    width = config_window.winfo_width()
+    height = config_window.winfo_height()
+    x = (config_window.winfo_screenwidth() // 2) - (width // 2)
+    y = (config_window.winfo_screenheight() // 2) - (height // 2)
+    config_window.geometry('{}x{}+{}+{}'.format(width, height, x, y))
+    
+    # 创建内容框架
+    content_frame = ttk.Frame(config_window, padding=20)
+    content_frame.pack(fill=tk.BOTH, expand=True)
+    
+    # 添加API URL标签和输入框
+    url_label = ttk.Label(content_frame, text="API服务器地址:", font=("SimHei", 10))
+    url_label.pack(anchor=tk.W, pady=(0, 5))
+    
+    url_var = tk.StringVar(value=API_BASE_URL)
+    url_entry = ttk.Entry(content_frame, textvariable=url_var, width=50, font=("SimHei", 10))
+    url_entry.pack(fill=tk.X, pady=(0, 15))
+    
+    # 添加测试按钮
+    def on_test():
+        test_url = url_var.get().strip()
+        if not test_url:
+            messagebox.showwarning("警告", "请输入有效的API地址")
+            return
+        
+        # 禁用按钮防止重复点击
+        test_button.config(state=tk.DISABLED)
+        status_var.set("正在测试连接...")
+        
+        # 在单独的线程中测试连接，避免UI阻塞
+        def test_in_thread():
+            success, message = test_api_connection(test_url)
+            
+            # 在主线程中更新UI
+            config_window.after(0, lambda: update_test_result(success, message))
+        
+        def update_test_result(success, message):
+            status_var.set(message)
+            test_button.config(state=tk.NORMAL)
+            
+            if success:
+                messagebox.showinfo("测试成功", message)
+            else:
+                messagebox.showerror("测试失败", message)
+        
+        # 启动测试线程
+        test_thread = threading.Thread(target=test_in_thread)
+        test_thread.daemon = True
+        test_thread.start()
+    
+    button_frame = ttk.Frame(content_frame)
+    button_frame.pack(fill=tk.X, pady=(0, 10))
+    
+    test_button = ttk.Button(button_frame, text="测试连接", command=on_test)
+    test_button.pack(side=tk.LEFT)
+    
+    # 添加状态标签
+    status_var = tk.StringVar(value="请点击'测试连接'按钮验证API服务器")
+    status_label = ttk.Label(content_frame, textvariable=status_var, foreground="blue", font=("SimHei", 9, "italic"))
+    status_label.pack(anchor=tk.W, pady=(5, 20))
+    
+    # 添加同步设置区域
+    sync_frame = ttk.LabelFrame(content_frame, text="同步设置")
+    sync_frame.pack(fill=tk.X, pady=(10, 0))
+    
+    # 读取当前同步配置
+    sync_config = read_sync_config()
+    
+    # 启用同步复选框
+    sync_enabled_var = tk.BooleanVar(value=sync_config["sync_enabled"])
+    sync_enabled_check = ttk.Checkbutton(sync_frame, text="启用数据同步", variable=sync_enabled_var)
+    sync_enabled_check.pack(anchor=tk.W, pady=(10, 5), padx=10)
+    
+    # 自动同步复选框
+    auto_sync_var = tk.BooleanVar(value=sync_config["auto_sync"])
+    auto_sync_check = ttk.Checkbutton(sync_frame, text="自动同步数据", variable=auto_sync_var)
+    auto_sync_check.pack(anchor=tk.W, pady=5, padx=10)
+    
+    # 同步间隔标签和输入框
+    interval_frame = ttk.Frame(sync_frame)
+    interval_frame.pack(anchor=tk.W, pady=5, padx=10, fill=tk.X)
+    
+    interval_label = ttk.Label(interval_frame, text="同步间隔(秒):")
+    interval_label.pack(side=tk.LEFT, padx=(0, 10))
+    
+    interval_var = tk.StringVar(value=str(sync_config["sync_interval"]))
+    interval_entry = ttk.Entry(interval_frame, textvariable=interval_var, width=10)
+    interval_entry.pack(side=tk.LEFT)
+    
+    # 保存按钮回调函数
+    def on_save():
+        # 保存API URL
+        new_url = url_var.get().strip()
+        if new_url:
+            save_api_base_url(new_url)
+        
+        # 保存同步设置
+        config = configparser.ConfigParser()
+        config_file = "app_config.ini"
+        
+        # 读取现有配置
+        if os.path.exists(config_file):
+            config.read(config_file, encoding='utf-8')
+        
+        # 确保Settings节存在
+        if "Settings" not in config:
+            config["Settings"] = {}
+        
+        # 更新同步设置
+        config["Settings"]["sync_enabled"] = "true" if sync_enabled_var.get() else "false"
+        config["Settings"]["auto_sync"] = "true" if auto_sync_var.get() else "false"
+        
+        # 验证并保存同步间隔
+        try:
+            interval = int(interval_var.get())
+            if interval > 0:
+                config["Settings"]["sync_interval"] = str(interval)
+        except ValueError:
+            pass
+        
+        # 保存配置
+        with open(config_file, "w") as f:
+            config.write(f)
+        
+        # 显示保存成功消息
+        messagebox.showinfo("保存成功", "配置已保存。重启程序后生效。")
+        config_window.destroy()
+    
+    # 添加底部按钮
+    bottom_frame = ttk.Frame(content_frame)
+    bottom_frame.pack(side=tk.BOTTOM, pady=20)
+    
+    cancel_button = ttk.Button(bottom_frame, text="取消", command=config_window.destroy, width=15)
+    cancel_button.pack(side=tk.RIGHT, padx=(0, 10))
+    
+    save_button = ttk.Button(bottom_frame, text="保存", command=on_save, width=15)
+    save_button.pack(side=tk.RIGHT)
+    
+    # 显示窗口
+    config_window.wait_window()
+
+
+def download_latest_database():
+    """从服务器下载最新的呼号数据库，添加重试逻辑"""
+    global API_BASE_URL
+    max_retries = 3  # 最大重试次数
+    retry_count = 0
+    last_error = ""
+    
+    while retry_count < max_retries:
+        try:
+            # 先检查是否需要更新数据库
+            if not check_database_update_needed():
+                return True
+            
+            # 显示3秒自动关闭的下载提示窗口
+            def show_auto_close_message():
+                message_window = tk.Toplevel()
+                message_window.title("数据同步")
+                message_window.geometry("400x150")
+                message_window.resizable(False, False)
+                message_window.configure(bg="#f0f0f0")
+                
+                # 窗口居中显示
+                message_window.update_idletasks()
+                width = message_window.winfo_width()
+                height = message_window.winfo_height()
+                x = (message_window.winfo_screenwidth() // 2) - (width // 2)
+                y = (message_window.winfo_screenheight() // 2) - (height // 2)
+                message_window.geometry('{}x{}+{}+{}'.format(width, height, x, y))
+                
+                # 添加提示标签
+                if retry_count > 0:
+                    retry_text = f"(重试 {retry_count}/{max_retries-1})"
+                else:
+                    retry_text = ""
+                
+                ttk.Label(message_window, text=f"正在从服务器下载最新数据库... {retry_text}", 
+                          font=("SimHei", 12)).pack(pady=30)
+                
+                # 禁用关闭按钮
+                message_window.protocol("WM_DELETE_WINDOW", lambda: None)
+                
+                # 3秒后自动关闭窗口
+                countdown_seconds = 3
+                def update_countdown():
+                    nonlocal countdown_seconds
+                    countdown_seconds -= 1
+                    if countdown_seconds > 0:
+                        message_window.after(1000, update_countdown)
+                    else:
+                        message_window.destroy()
+                
+                # 开始倒计时
+                message_window.after(1000, update_countdown)
+                
+                # 显示窗口
+                message_window.wait_window()
+            
+            # 在主线程中显示自动关闭的消息窗口
+            root = tk.Tk()
+            root.withdraw()  # 隐藏主窗口
+            root.after(0, lambda: [show_auto_close_message(), root.destroy()])
+            root.mainloop()
+            
+            # 发送请求下载数据库
+            # 在下载新数据库前，不再删除老版数据库文件，保留历史版本
+            try:
+                # 确保download文件夹存在
+                download_folder = "download"
+                if not os.path.exists(download_folder):
+                    os.makedirs(download_folder)
+                    print("已创建download文件夹")
+            except Exception as e:
+                print(f"创建下载文件夹时发生错误: {str(e)}")
+                
+            # 设置请求超时和重试参数
+            timeout = 30  # 30秒超时
+            headers = {'User-Agent': f'RollCallApp/{CLIENT_VERSION}'}
+            response = requests.get(f"{API_BASE_URL}/api/download_call_sign_library", 
+                                   timeout=timeout, headers=headers)
+            
+            if response.status_code == 200:
+                # 保存下载的数据库文件
+                download_folder = "download"
+                if not os.path.exists(download_folder):
+                    os.makedirs(download_folder)
+                
+                # 为主数据库文件添加时间后缀
+                timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+                local_db_path = os.path.join(download_folder, f"master_call_sign_library_{timestamp}.db")
+                
+                # 保存新数据库
+                with open(local_db_path, "wb") as file:
+                    file.write(response.content)
+                
+                # 同步下载的数据库到本地数据库
+                sync_downloaded_database(local_db_path)
+                
+                # 保存服务器数据库版本信息
+                try:
+                    response = requests.get(f"{API_BASE_URL}/api/get_database_version", timeout=10)
+                    if response.status_code == 200:
+                        server_data = response.json()
+                        server_version = server_data.get('last_updated', '')
+                        if server_version:
+                            save_database_version(server_version)
+                except Exception as e:
+                    print(f"保存服务器数据库版本时发生错误: {str(e)}")
+                
+                # 清理旧的数据库文件，只保留最近两个
+                try:
+                    import re
+                    # 获取download文件夹中的所有主数据库文件
+                    db_files = []
+                    for file in os.listdir(download_folder):
+                        # 匹配主数据库文件格式 master_call_sign_library_YYYYMMDD_HHMMSS.db
+                        match = re.match(r'master_call_sign_library_(\d{8}_\d{6})\.db', file)
+                        if match:
+                            timestamp_str = match.group(1)
+                            file_path = os.path.join(download_folder, file)
+                            # 转换时间戳字符串为datetime对象用于排序
+                            file_time = datetime.strptime(timestamp_str, '%Y%m%d_%H%M%S')
+                            db_files.append((file_time, file_path))
+                    
+                    # 按时间戳降序排序（最新的在前）
+                    db_files.sort(reverse=True)
+                    
+                    # 保留最近两个，删除其余的
+                    max_keep = 2
+                    files_to_delete = db_files[max_keep:]
+                    for _, file_path in files_to_delete:
+                        try:
+                            os.remove(file_path)
+                            print(f"已删除旧数据库文件: {file_path}")
+                        except Exception as e:
+                            print(f"删除旧数据库文件时出错: {str(e)}")
+                except Exception as e:
+                    print(f"清理旧数据库文件时发生错误: {str(e)}")
+                
+                # 显示成功提示
+                root = tk.Tk()
+                root.withdraw()
+                messagebox.showinfo("数据同步", "数据库下载成功并已同步到本地！")
+                root.destroy()
+                
+                return True
+            else:
+                # 记录错误信息
+                last_error = f"服务器返回错误状态码: {response.status_code}"
+                print(f"下载数据库失败 {last_error}")
+                
+                # 如果是404错误，提供API配置对话框
+                if response.status_code == 404:
+                    # 显示错误提示和配置选项
+                    root = tk.Tk()
+                    root.withdraw()
+                    result = messagebox.askyesno("数据同步失败", 
+                                               f"服务器返回404错误 (资源未找到)。\n\n" \
+                                               f"是否要配置API服务器地址？")
+                    root.destroy()
+                    
+                    if result:
+                        show_api_config_dialog()
+                        # 重新加载API URL
+                        API_BASE_URL = load_api_base_url()
+                        # 重置重试计数，重新开始尝试
+                        retry_count = -1  # 因为后面会+1，所以设为-1
+                
+        except requests.exceptions.RequestException as e:
+            last_error = f"网络请求错误: {str(e)}"
+            print(f"下载数据库失败 {last_error}")
+        except Exception as e:
+            last_error = f"发生未知错误: {str(e)}"
+            print(f"下载数据库失败 {last_error}")
+        
+        # 增加重试计数
+        retry_count += 1
+        
+        # 如果还有重试次数，等待一段时间后重试
+        if retry_count < max_retries:
+            wait_time = 2  # 等待2秒后重试
+            print(f"{wait_time}秒后重试...")
+            time.sleep(wait_time)
+        else:
+            # 所有重试都失败，不显示详细错误提示，仅返回失败状态
+            print(f"下载数据库失败（所有重试均失败）: {last_error}")
+            return False
+    
+    # 正常情况下不会到达这里，但为了代码完整性
+    return False
+        
+def sync_downloaded_database(master_db_path):
+    """将下载的数据库中的call_sign_library表同步到本地数据库"""
+    try:
+        # 检查下载的主数据库是否存在
+        if not os.path.exists(master_db_path):
+            print(f"下载的主数据库不存在: {master_db_path}")
+            return
+        
+        master_conn = sqlite3.connect(master_db_path)
+        master_cursor = master_conn.cursor()
+        
+        # 连接本地历史数据库
+        local_conn = sqlite3.connect('call_sign_history.db')
+        local_cursor = local_conn.cursor()
+        
+        # 确保本地数据库有call_sign_library表
+        local_cursor.execute('''
+        CREATE TABLE IF NOT EXISTS call_sign_library (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            call_sign TEXT UNIQUE NOT NULL,
+            qth TEXT,
+            equipment TEXT,
+            power TEXT,
+            antenna TEXT
+        )
+        ''')
+        
+        # 从主数据库读取call_sign_library表数据
+        master_cursor.execute("SELECT call_sign, qth, equipment, power, antenna FROM call_sign_library")
+        records = master_cursor.fetchall()
+        
+        # 统计信息
+        records_added = 0
+        records_updated = 0
+        
+        # 同步每条记录到本地数据库
+        for record in records:
+            call_sign, qth, equipment, power, antenna = record
+            call_sign = call_sign.strip().upper()  # 确保呼号为大写
+            
+            if not call_sign:
+                continue
+            
+            # 检查本地数据库中是否已存在该呼号
+            local_cursor.execute("SELECT id FROM call_sign_library WHERE call_sign = ?", (call_sign,))
+            existing_record = local_cursor.fetchone()
+            
+            if existing_record:
+                # 更新已存在的记录
+                local_cursor.execute('''
+                UPDATE call_sign_library 
+                SET qth = ?, equipment = ?, power = ?, antenna = ? 
+                WHERE call_sign = ?
+                ''', (qth, equipment, power, antenna, call_sign))
+                records_updated += 1
+            else:
+                # 插入新记录
+                local_cursor.execute('''
+                INSERT INTO call_sign_library (call_sign, qth, equipment, power, antenna) 
+                VALUES (?, ?, ?, ?, ?)
+                ''', (call_sign, qth, equipment, power, antenna))
+                records_added += 1
+        
+        # 提交更改
+        local_conn.commit()
+        
+        # 关闭连接
+        master_conn.close()
+        local_conn.close()
+        
+        print(f"成功同步数据库: 新增{records_added}条记录, 更新{records_updated}条记录")
+        
+        # 注意：数据库文件将被保留，不再在下次下载时销毁，以保留历史版本
+    except Exception as e:
+        print(f"同步数据库时发生错误: {str(e)}")
+
+def upload_database_changes():
+    """向服务器上传本地数据库变更"""
+    try:
+        # 检查本地数据库是否存在
+        local_db_path = "roll_call_database.db"
+        if not os.path.exists(local_db_path):
+            return False
+        
+        # 准备上传数据
+        files = {'file': open(local_db_path, 'rb')}
+        data = {'sync_time': datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
+        
+        # 发送请求上传数据库
+        response = requests.post(f"{API_BASE_URL}/api/upload_database", files=files, data=data)
+        if response.status_code == 200:
+            result = response.json()
+            if result.get('success'):
+                return True
+            else:
+                print(f"上传数据库失败: {result.get('error', '未知错误')}")
+                return False
+        else:
+            print(f"上传数据库失败: 服务器返回错误状态码 {response.status_code}")
+            return False
+    except Exception as e:
+        print(f"上传数据库时发生错误: {str(e)}")
+        return False
+
+def sync_data_with_server():
+    """与服务器同步数据"""
+    try:
+        # 读取同步配置
+        config = read_sync_config()
+        if not config["sync_enabled"]:
+            print("数据同步功能已禁用")
+            return
+        
+        # 首先上传本地变更
+        upload_database_changes()
+        
+        # 然后下载最新数据
+        success = download_latest_database()
+        
+        # 如果下载失败，显示提示消息
+        if not success:
+            # 确保在主线程中显示消息
+            root = tk.Tk()
+            root.withdraw()
+            messagebox.showinfo("数据同步", "同步失败将使用本地库")
+            root.destroy()
+        
+        # 如果启用了自动同步，设置定时任务
+        if config["auto_sync"]:
+            # 等待指定间隔后再次同步
+            threading.Timer(config["sync_interval"], sync_data_with_server).start()
+    except Exception as e:
+        print(f"数据同步过程中发生错误: {str(e)}")
+        # 显示同步失败提示
+        try:
+            root = tk.Tk()
+            root.withdraw()
+            messagebox.showinfo("数据同步", "同步失败将使用本地库")
+            root.destroy()
+        except:
+            pass
+
+
+if __name__ == "__main__":
+    # 先创建主窗口但隐藏
+    root = tk.Tk()
+    root.withdraw()  # 隐藏主窗口
+    
+    # 创建应用实例（但不显示）
+    app = RollCallApp(root)
+    
+    # 显示协议确认窗口
+    if not show_agreement_dialog():
+        # 用户取消，退出程序
+        root.destroy()
+        exit()
+    
+    # 启动数据同步线程
+    sync_thread = threading.Thread(target=sync_data_with_server)
+    sync_thread.daemon = True
+    sync_thread.start()
+    
+    # 用户同意，显示主窗口并启动程序
+    root.deiconify()  # 显示主窗口
+    root.mainloop()
+    

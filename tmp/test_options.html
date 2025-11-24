@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>测试选择加回填功能</title>
+    <style>
+        body { font-family: Arial, sans-serif; margin: 20px; }
+        .input-group { margin: 10px 0; }
+        label { display: block; margin-bottom: 5px; }
+        input { width: 300px; padding: 8px; }
+        .dropdown { border: 1px solid #ccc; max-height: 150px; overflow-y: auto; width: 300px; }
+        .dropdown-item { padding: 8px; cursor: pointer; border-bottom: 1px solid #eee; }
+        .dropdown-item:hover { background-color: #f0f0f0; }
+    </style>
+</head>
+<body>
+    <h1>测试选择加回填功能</h1>
+    
+    <div class="input-group">
+        <label for="equipment">设备（输入测试）:</label>
+        <input type="text" id="equipment" placeholder="输入设备名称，如：7900">
+        <div class="dropdown" id="equipmentDropdown" style="display: none;"></div>
+    </div>
+    
+    <div class="input-group">
+        <label for="power">功率（输入测试）:</label>
+        <input type="text" id="power" placeholder="输入功率，如：1W">
+        <div class="dropdown" id="powerDropdown" style="display: none;"></div>
+    </div>
+    
+    <div class="input-group">
+        <label for="antenna">天馈（输入测试）:</label>
+        <input type="text" id="antenna" placeholder="输入天馈，如：GP">
+        <div class="dropdown" id="antennaDropdown" style="display: none;"></div>
+    </div>
+
+    <script>
+        // 测试设备选择功能
+        const equipmentInput = document.getElementById('equipment');
+        const equipmentDropdown = document.getElementById('equipmentDropdown');
+        
+        equipmentInput.addEventListener('input', function() {
+            const query = this.value.trim();
+            if (query.length < 1) {
+                equipmentDropdown.style.display = 'none';
+                return;
+            }
+            
+            fetch('http://127.0.0.1:4567/api/options/equipment')
+                .then(response => response.json())
+                .then(data => {
+                    if (data.success && data.options) {
+                        const filtered = data.options.filter(opt => 
+                            opt.toLowerCase().includes(query.toLowerCase())
+                        );
+                        
+                        if (filtered.length > 0) {
+                            equipmentDropdown.innerHTML = '';
+                            filtered.forEach(opt => {
+                                const item = document.createElement('div');
+                                item.className = 'dropdown-item';
+                                item.textContent = opt;
+                                item.onclick = () => {
+                                    equipmentInput.value = opt;
+                                    equipmentDropdown.style.display = 'none';
+                                };
+                                equipmentDropdown.appendChild(item);
+                            });
+                            equipmentDropdown.style.display = 'block';
+                        } else {
+                            equipmentDropdown.style.display = 'none';
+                        }
+                    }
+                })
+                .catch(error => console.error('设备API错误:', error));
+        });
+
+        // 测试功率选择功能
+        const powerInput = document.getElementById('power');
+        const powerDropdown = document.getElementById('powerDropdown');
+        
+        powerInput.addEventListener('input', function() {
+            const query = this.value.trim();
+            if (query.length < 1) {
+                powerDropdown.style.display = 'none';
+                return;
+            }
+            
+            fetch('http://127.0.0.1:4567/api/options/power')
+                .then(response => response.json())
+                .then(data => {
+                    if (data.success && data.options) {
+                        const filtered = data.options.filter(opt => 
+                            opt.toLowerCase().includes(query.toLowerCase())
+                        );
+                        
+                        if (filtered.length > 0) {
+                            powerDropdown.innerHTML = '';
+                            filtered.forEach(opt => {
+                                const item = document.createElement('div');
+                                item.className = 'dropdown-item';
+                                item.textContent = opt;
+                                item.onclick = () => {
+                                    powerInput.value = opt;
+                                    powerDropdown.style.display = 'none';
+                                };
+                                powerDropdown.appendChild(item);
+                            });
+                            powerDropdown.style.display = 'block';
+                        } else {
+                            powerDropdown.style.display = 'none';
+                        }
+                    }
+                })
+                .catch(error => console.error('功率API错误:', error));
+        });
+
+        // 测试天馈选择功能
+        const antennaInput = document.getElementById('antenna');
+        const antennaDropdown = document.getElementById('antennaDropdown');
+        
+        antennaInput.addEventListener('input', function() {
+            const query = this.value.trim();
+            if (query.length < 1) {
+                antennaDropdown.style.display = 'none';
+                return;
+            }
+            
+            fetch('http://127.0.0.1:4567/api/options/antenna')
+                .then(response => response.json())
+                .then(data => {
+                    if (data.success && data.options) {
+                        const filtered = data.options.filter(opt => 
+                            opt.toLowerCase().includes(query.toLowerCase())
+                        );
+                        
+                        if (filtered.length > 0) {
+                            antennaDropdown.innerHTML = '';
+                            filtered.forEach(opt => {
+                                const item = document.createElement('div');
+                                item.className = 'dropdown-item';
+                                item.textContent = opt;
+                                item.onclick = () => {
+                                    antennaInput.value = opt;
+                                    antennaDropdown.style.display = 'none';
+                                };
+                                antennaDropdown.appendChild(item);
+                            });
+                            antennaDropdown.style.display = 'block';
+                        } else {
+                            antennaDropdown.style.display = 'none';
+                        }
+                    }
+                })
+                .catch(error => console.error('天馈API错误:', error));
+        });
+
+        // 点击其他地方隐藏下拉框
+        document.addEventListener('click', function(e) {
+            if (!equipmentInput.contains(e.target)) equipmentDropdown.style.display = 'none';
+            if (!powerInput.contains(e.target)) powerDropdown.style.display = 'none';
+            if (!antennaInput.contains(e.target)) antennaDropdown.style.display = 'none';
+        });
+    </script>
+</body>
+</html>

@@ -1,0 +1,23 @@
+# 呼号库数据上传服务器依赖包
+# 服务器端依赖
+# 使用以下命令安装所有依赖:
+# pip install -r requirements.txt
+
+# 核心Web框架
+flask>=2.0.0
+werkzeug>=2.0.0
+
+# HTTP请求处理
+requests>=2.25.0
+
+# WSGI服务器选项（选择其一或根据宝塔环境需求安装）
+# uwsgi>=2.0.19  # 宝塔Python项目管理器支持的WSGI服务器（在Windows上不兼容）
+gunicorn>=20.1.0  # 另一个常用的WSGI服务器
+
+# 数据库相关
+# sqlite3  # Python标准库自带，无需通过pip安装
+
+# 其他可能需要的依赖
+click>=8.0.0  # Flask的依赖，确保版本兼容
+itsdangerous>=2.0.0  # Flask的安全相关依赖
+Jinja2>=3.0.0  # Flask的模板引擎

@@ -1,0 +1,32 @@
+# 呼号输入问题修复说明
+
+## 问题描述
+用户报告在点名软件中，输入5位呼号时可以正确识别省份，但输入6位呼号时出现错误。
+
+## 问题分析
+经过详细调查，我发现：
+
+1. 核心的省份识别功能（`call_sign_province_mapper.recognize_province()`方法）本身没有对呼号长度进行限制，可以正确处理6位呼号。
+2. 通过测试脚本验证，6位呼号如"BH2VLQ"可以被正确识别为辽宁省。
+3. 问题的根源在于roll_call_app.py中呼号输入框的宽度设置为7个字符，这可能导致在某些情况下显示或处理不完整。
+
+## 解决方案
+我修改了roll_call_app.py文件，将呼号输入框的宽度从7增加到15：
+
+```python
+# 修改前
+self.call_sign_entry = ttk.Entry(input_frame, textvariable=self.call_sign_var, width=7)
+
+# 修改后
+self.call_sign_entry = ttk.Entry(input_frame, textvariable=self.call_sign_var, width=15)
+```
+
+这个修改允许用户输入和查看更长的呼号，同时不影响核心的省份识别功能。
+
+## 测试建议
+1. 重启点名软件（roll_call_app.py）
+2. 尝试输入6位呼号（如"BH2VLQ"），检查是否能正确识别省份
+3. 也可以测试5位呼号（如"BA1AA"），确保原有功能不受影响
+
+## 结论
+这个问题主要是UI显示和交互方面的限制，而非核心功能问题。通过增加输入框宽度，可以提供更好的用户体验，支持更长的呼号输入。
