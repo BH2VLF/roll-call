@@ -89,7 +89,7 @@ app.config['MAX_CONTENT_LENGTH'] = MAX_CONTENT_LENGTH
 app.config['SECRET_KEY'] = os.urandom(24)
 
 # 版本信息
-VERSION = "1.10"
+VERSION = "1.11"
 
 # 验证文件扩展名函数
 def allowed_file(filename):

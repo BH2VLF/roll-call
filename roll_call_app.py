@@ -10,6 +10,21 @@ from tkinter import ttk, messagebox, filedialog
 from datetime import datetime, timedelta
 import sqlite3
 import re
+
+# 修复 Python 3.12+ SQLite datetime 弃用警告
+def adapt_datetime(dt):
+    """适配 datetime 对象到 SQLite"""
+    return dt.isoformat()
+
+def convert_datetime(val):
+    """从 SQLite 转换 datetime 对象"""
+    return datetime.fromisoformat(val.decode())
+
+# 注册适配器
+sqlite3.register_adapter(datetime, adapt_datetime)
+sqlite3.register_converter("DATETIME", convert_datetime)
+
+import re
 import pickle
 import configparser
 import threading
@@ -31,6 +46,13 @@ import docx
 
 # 导入抓取盒子工具模块
 from tools import pi_star_http_test
+
+# 导入客户端更新模块
+try:
+    from client_updater import ClientUpdater
+except ImportError:
+    # 如果client_updater不存在，使用简化版本
+    ClientUpdater = None
 
 
 # 尝试从配置文件读取API_BASE_URL
@@ -61,7 +83,28 @@ def load_api_base_url():
 API_BASE_URL = load_api_base_url()
 
 # 客户端版本号
-CLIENT_VERSION = "1.08"
+CLIENT_VERSION = "1.11"
+
+# 默认快捷键配置
+DEFAULT_SHORTCUTS = {
+    "fetch_call_sign": "ESC",
+    "delete_selected": "Delete",
+    "export_records": "F6",
+    "clear_history": "F9",
+    "show_history": "F7",
+    "search_records": "F8",
+    "alternative_1": "F1",
+    "alternative_2": "F2",
+    "alternative_3": "F3",
+    "alternative_4": "F4",
+    "alternative_5": "F5"
+}
+
+def main():
+    """程序入口点，用于打包后的exe文件"""
+    root = tk.Tk()
+    app = RollCallApp(root)
+    root.mainloop()
 
 class RollCallApp:
     def __init__(self, root):
@@ -95,7 +138,8 @@ class RollCallApp:
         
         # 数据存储
         self.records = []
-        self.current_rank = 1
+        self.start_rank = 1  # 自定义起始名次
+        self.current_rank = self.start_rank
         self.qth_pinyin_converting = False  # 防止转换循环的标志
         self.qth_updating = False  # 防止QTH更新循环的标志
         self.qth_dropdown = None  # QTH下拉选择框
@@ -106,8 +150,8 @@ class RollCallApp:
         
         # 接入方式映射（数字到文本）
         self.access_method_map = {
-            "1": "数字中继接入",
-            "2": "热点盒子接入",
+            "1": "热点盒子",
+            "2": "数字中继",
             "3": "ROIP直通",
             "4": "软件接入",
             "5": "模拟中继",
@@ -117,10 +161,24 @@ class RollCallApp:
             "9": "短波FM" 
         }
         
-        # 创建主框架
-        self.main_frame = ttk.Frame(root, padding="10")
-        self.main_frame.pack(fill=tk.BOTH, expand=True)
+        # 快捷键配置
+        self.load_shortcut_config()
         
+        # 创建主框架
+        # 创建主标签页控件（隐藏）
+        self.notebook = ttk.Notebook(root)
+        # 隐藏标签页
+        style = ttk.Style()
+        style.layout('TNotebook.Tab', [])
+        self.notebook.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
+        
+        # 创建主界面标签页
+        self.main_frame = ttk.Frame(self.notebook)
+        self.notebook.add(self.main_frame, text="")
+        
+
+        
+        # 在主框架中创建原有内容
         # 创建台网点名输入区域
         self.create_station_name_frame()
         
@@ -158,6 +216,9 @@ class RollCallApp:
         
         # 绑定点击事件
         self.copyright_label.bind("<Button-1>", self.on_copyright_click)
+        
+        # 绑定快捷键
+        self.bind_shortcuts()
     
     def create_station_name_frame(self):
         """创建台网点名输入区域"""
@@ -190,6 +251,10 @@ class RollCallApp:
         # 确认按钮
         self.confirm_button = ttk.Button(station_frame, text="确认", command=self.on_confirm, width=10)
         self.confirm_button.grid(row=0, column=6, padx=5, pady=5, sticky=tk.W)
+        
+        # 设置起始名次按钮
+        self.set_start_rank_button = ttk.Button(station_frame, text="设置起始名次", command=self.set_start_rank, width=12)
+        self.set_start_rank_button.grid(row=0, column=7, padx=5, pady=5, sticky=tk.W)
         
         # 设置焦点到台网点名输入框
         self.station_name_entry.focus()
@@ -229,7 +294,7 @@ class RollCallApp:
                 )
             else:
                 self.access_method_label.config(
-                    text="接入方式列表: 1-数字中继接入, 2-热点盒子接入, 3-ROIP直通, 4-软件接入"
+                    text="接入方式列表: 1-热点盒子, 2-数字中继, 3-ROIP直通, 4-软件接入"
                 )
         
         # 控制抓取盒子区域的显示/隐藏
@@ -892,7 +957,7 @@ class RollCallApp:
         
         self.access_method_label = ttk.Label(
             input_frame, 
-            text="接入方式列表: " + ("4-软件接入, 5-模拟中继, 6-模拟直频, 7-短波CW, 8-短波SSB, 9-短波FM" if hasattr(self, 'network_type_var') and self.network_type_var.get() == "模拟台网" else "1-数字中继接入, 2-热点盒子接入, 3-ROIP直通, 4-软件接入"), 
+            text="接入方式列表: " + ("4-软件接入, 5-模拟中继, 6-模拟直频, 7-短波CW, 8-短波SSB, 9-短波FM" if hasattr(self, 'network_type_var') and self.network_type_var.get() == "模拟台网" else "1-热点盒子, 2-数字中继, 3-ROIP直通, 4-软件接入"), 
             font=("SimHei", 9),
             foreground="#555555"
         )
@@ -941,7 +1006,7 @@ class RollCallApp:
         """初始化主控行"""
         # 主控行不自动填充台网信息中的主控呼号
         # 插入空的主控行，序号为"主控"
-        master_values = ("主控", "", "", "", "", "", "", datetime.now().strftime("%H:%M:%S"))
+        master_values = ("主控", "", "", "", "", "", "", datetime.now().strftime("%H:%M"))
         self.tree.insert("", 0, values=master_values, tags=('master_tag',))
     
     def update_master_row(self):
@@ -966,7 +1031,7 @@ class RollCallApp:
             master_values = ("主控", existing_master_call_sign, "", "", "", "", "", "")
         else:
             # 重新插入空的主控行，不自动填充台网信息中的主控呼号
-            master_values = ("主控", "", "", "", "", "", "", datetime.now().strftime("%H:%M:%S"))
+            master_values = ("主控", "", "", "", "", "", "", datetime.now().strftime("%H:%M"))
         self.tree.insert("", 0, values=master_values, tags=('master_tag',))
     
     def update_master_row_with_operator_call_sign(self, operator_call_sign):
@@ -979,7 +1044,7 @@ class RollCallApp:
                 break
         
         # 使用台网信息中的主控呼号重新插入主控行
-        master_values = ("主控", operator_call_sign, "", "", "", "", "", datetime.now().strftime("%H:%M:%S"))
+        master_values = ("主控", operator_call_sign, "", "", "", "", "", datetime.now().strftime("%H:%M"))
         self.tree.insert("", 0, values=master_values, tags=('master_tag',))
         
     def create_button_frame(self):
@@ -991,23 +1056,23 @@ class RollCallApp:
         # self.add_button.pack(side=tk.LEFT, padx=5)
         
         # 删除选中按钮
-        self.delete_button = ttk.Button(button_frame, text="删除选中", command=self.delete_selected)
+        self.delete_button = ttk.Button(button_frame, text="删除选中 (Del)", command=self.delete_selected)
         self.delete_button.pack(side=tk.LEFT, padx=5)
         
         # 生成表单按钮
-        self.export_button = ttk.Button(button_frame, text="生成表单", command=self.export_records)
+        self.export_button = ttk.Button(button_frame, text="生成表单 (F7)", command=self.export_records)
         self.export_button.pack(side=tk.LEFT, padx=5)
         
         # 历史记录管理按钮
-        self.history_button = ttk.Button(button_frame, text="历史记录管理", command=self.show_history)
+        self.history_button = ttk.Button(button_frame, text="历史记录管理 (F9)", command=self.show_history)
         self.history_button.pack(side=tk.LEFT, padx=5)
         
         # 历史点名查询按钮
-        self.search_button = ttk.Button(button_frame, text="历史点名查询", command=self.search_roll_call_records)
+        self.search_button = ttk.Button(button_frame, text="历史点名查询 (F10)", command=self.search_roll_call_records)
         self.search_button.pack(side=tk.LEFT, padx=5)
         
         # 清空历史按钮
-        self.clear_history_button = ttk.Button(button_frame, text="清空历史", command=self.clear_history)
+        self.clear_history_button = ttk.Button(button_frame, text="清空历史 (F8)", command=self.clear_history)
         self.clear_history_button.pack(side=tk.LEFT, padx=5)
         
         # 修改管理员密码按钮 - 默认隐藏，通过点击6次版权信息显示
@@ -1321,28 +1386,29 @@ class RollCallApp:
         # 创建pi-star测试工具实例 - 初始化为None，稍后在连接测试时创建
         self.pistar_tester = None
         
+        # 初始化备选框列表
+        self.alternative_entries = []
+        
         # 创建输入框架
         input_frame = ttk.Frame(self.digital_network_frame)
         input_frame.pack(fill=tk.X, pady=5)
         
         # 移除自适应列宽配置，使用固定宽度布局
         
-        # 添加5个水平排列的空白备选框
-        self.alternative_entries = []
-        # 将备选框移到盒子地址前面
+        # 添加5个水平排列的空白备选框和盒子地址输入放在同一行
         ttk.Label(input_frame, text="备选框:").grid(row=0, column=0, sticky=tk.W, pady=2, padx=3)
         for i in range(5):
             entry = ttk.Entry(input_frame, width=10)
-            entry.grid(row=0, column=i+1, padx=(0, 0), pady=2, sticky=tk.W)
+            entry.grid(row=0, column=i+1, padx=(0, 5), pady=2, sticky=tk.W)
             # 添加点击事件绑定，点击备选框时将呼号填充到主呼号输入框
             entry.bind('<Button-1>', lambda event, idx=i: self.on_alternative_entry_click(idx))
             self.alternative_entries.append(entry)
         
         # IP地址/主机名输入
-        ttk.Label(input_frame, text="盒子地址:").grid(row=0, column=7, padx=3, pady=2, sticky=tk.W)
+        ttk.Label(input_frame, text="盒子地址:").grid(row=0, column=6, padx=(10, 3), pady=2, sticky=tk.W)
         self.pistar_host_var = tk.StringVar(value="192.168.119.40")
-        self.pistar_host_entry = ttk.Entry(input_frame, textvariable=self.pistar_host_var, width=20)
-        self.pistar_host_entry.grid(row=0, column=8, padx=3, pady=2, sticky=tk.W)
+        self.pistar_host_entry = ttk.Entry(input_frame, textvariable=self.pistar_host_var, width=15)
+        self.pistar_host_entry.grid(row=0, column=7, padx=3, pady=2, sticky=tk.W)
         
         # 创建用户名和密码的高级选项框架（默认隐藏）
         self.advanced_options_frame = ttk.Frame(input_frame)
@@ -1365,23 +1431,20 @@ class RollCallApp:
         
         # 用于显示高级选项的按钮
         self.show_advanced_button = ttk.Button(input_frame, text="显示高级选项", command=self.toggle_advanced_options)
-        self.show_advanced_button.grid(row=0, column=9, padx=3, pady=2, sticky=tk.W)
-        # 默认隐藏高级选项按钮
-        self.show_advanced_button.grid_remove()
+        self.show_advanced_button.grid(row=0, column=8, padx=3, pady=2, sticky=tk.W)
         
-        # 在输入框架中添加所有按钮，使其与主机地址在同一行显示
         # 连接/断开按钮（根据连接状态自动切换）
         self.connection_button = ttk.Button(input_frame, text="连接", command=self.pistar_toggle_connection)
-        self.connection_button.grid(row=0, column=10, padx=3, pady=2, sticky=tk.W)
+        self.connection_button.grid(row=0, column=9, padx=3, pady=2, sticky=tk.W)
 
         # 时隙选择单选框
         self.timeslot_var = tk.IntVar(value=1)  # 默认选择时隙1
-        ttk.Radiobutton(input_frame, text="时隙1", variable=self.timeslot_var, value=1).grid(row=0, column=11, padx=(3, 0), pady=1, sticky=tk.W)
-        ttk.Radiobutton(input_frame, text="时隙2", variable=self.timeslot_var, value=2).grid(row=0, column=11, padx=(60, 3), pady=1, sticky=tk.W)
+        ttk.Radiobutton(input_frame, text="时隙1", variable=self.timeslot_var, value=1).grid(row=0, column=10, padx=(3, 0), pady=1, sticky=tk.W)
+        ttk.Radiobutton(input_frame, text="时隙2", variable=self.timeslot_var, value=2).grid(row=0, column=10, padx=(60, 3), pady=1, sticky=tk.W)
 
         # 抓取呼号按钮
         self.pistar_test_button = ttk.Button(input_frame, text="抓取呼号", command=self.pistar_run_test, state='disabled')
-        self.pistar_test_button.grid(row=0, column=12, padx=3, pady=2, sticky=tk.W)
+        self.pistar_test_button.grid(row=0, column=11, padx=3, pady=2, sticky=tk.W)
         
         # 创建日志区域框架
         self.log_frame = ttk.LabelFrame(self.digital_network_frame, text="测试日志")
@@ -1586,8 +1649,8 @@ class RollCallApp:
                     # 更新通话记录
                     self.root.after(0, lambda: self._update_call_records(status_info))
             except Exception as e:
-                error_msg = f"测试失败: {str(e)}"
-                self.root.after(0, lambda: messagebox.showerror("错误", error_msg))
+                error_msg = str(e)
+                self.root.after(0, lambda: messagebox.showerror("错误", f"测试失败: {error_msg}"))
             finally:
                 # 重新启用按钮
                 self.root.after(0, lambda: self.pistar_test_button.config(state='normal'))
@@ -1619,14 +1682,39 @@ class RollCallApp:
             if 'call_records' in status_info and status_info['call_records']:
                 print(f"通话记录数量: {len(status_info['call_records'])} ")
                 
-                # 获取当前时间和5分钟前的时间（放宽时间限制）
+                # 获取当前时间和一分钟前的时间
                 current_time = datetime.now()
-                five_minutes_ago = current_time - timedelta(minutes=5)
-                print(f"当前时间: {current_time}, 5分钟前时间: {five_minutes_ago}")
+                thirty_seconds_ago = current_time - timedelta(seconds=60)
+                print(f"当前时间: {current_time}, 一分钟前时间: {thirty_seconds_ago}")
                 
                 # 解析时间字符串的函数
                 def parse_time_str(time_str):
                     try:
+                        # 处理WPSD格式："03:20:36 PM Nov 16"
+                        if 'pm' in time_str.lower() or 'am' in time_str.lower():
+                            # WPSD格式："03:20:36 PM Nov 16"
+                            time_match = re.search(r'(\d{1,2}:\d{2}:\d{2})\s*(am|pm)\s*(\w+\s+\d+)', time_str.lower())
+                            if time_match:
+                                time_part, period, date_part = time_match.groups()
+                                
+                                # 解析时间部分
+                                hour, minute, second = map(int, time_part.split(':'))
+                                
+                                # 转换为24小时制
+                                if period == 'pm' and hour < 12:
+                                    hour += 12
+                                elif period == 'am' and hour == 12:
+                                    hour = 0
+                                
+                                # 解析日期部分
+                                month_map = {'jan': 1, 'feb': 2, 'mar': 3, 'apr': 4, 'may': 5, 'jun': 6,
+                                             'jul': 7, 'aug': 8, 'sep': 9, 'oct': 10, 'nov': 11, 'dec': 12}
+                                month_str, day_str = date_part.split()
+                                month = month_map.get(month_str.lower()[:3], current_time.month)
+                                day = int(day_str)
+                                
+                                return datetime(current_time.year, month, day, hour, minute, second)
+                        
                         # 处理格式如 "HH:MM:SS Oct 2nd" 的时间
                         if ' ' in time_str and any(month in time_str for month in ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']):
                             parts = time_str.split()
@@ -1634,16 +1722,16 @@ class RollCallApp:
                             month_part = parts[1]  # Oct
                             day_part = parts[2]    # 2nd, 3rd, etc.
                             
+                            # 解析时间部分
+                            hour, minute, second = map(int, time_part.split(':'))
+                            
                             # 解析日（去掉序数词后缀）
                             day = int(re.search(r'\d+', day_part).group())
                             
-                            # 解析月
-                            month_map = {'Jan': 1, 'Feb': 2, 'Mar': 3, 'Apr': 4, 'May': 5, 'Jun': 6,
-                                         'Jul': 7, 'Aug': 8, 'Sep': 9, 'Oct': 10, 'Nov': 11, 'Dec': 12}
-                            month = month_map[month_part]
-                            
-                            # 解析时间
-                            hour, minute, second = map(int, time_part.split(':'))
+                            # 月份映射
+                            month_map = {'jan': 1, 'feb': 2, 'mar': 3, 'apr': 4, 'may': 5, 'jun': 6,
+                                         'jul': 7, 'aug': 8, 'sep': 9, 'oct': 10, 'nov': 11, 'dec': 12}
+                            month = month_map.get(month_part.lower()[:3], current_time.month)
                             
                             # 使用当前年份
                             return datetime(current_time.year, month, day, hour, minute, second)
@@ -1689,25 +1777,56 @@ class RollCallApp:
                         rf_records.append((time_str, call_sign))
                         print(f"找到RF来源记录: {call_sign} (时间: {time_str})")
                     
-                    # 收集5分钟内的所有呼叫（放宽时间和来源限制）
-                    if call_sign and record_time and record_time >= five_minutes_ago:
-                        print(f"收集5分钟内的{source}来源呼叫: {call_sign} (时间: {time_str}, 解析后时间: {record_time})")
-                        recent_net_records.append((record_time, call_sign))
-                    # 如果时间解析失败，也收集所有有效的呼号
-                    elif call_sign and not record_time:
-                        print(f"时间解析失败，但仍收集呼号: {call_sign} (时间: {time_str})")
-                        recent_net_records.append((current_time, call_sign))
+                    # 收集符合条件的呼叫
+                    if call_sign:
+                        # 标准PI-STAR系统：保持原有条件（一分钟内的net呼叫）
+                        if source == 'net':
+                            # 检查时间是否在一分钟内
+                            if record_time and record_time >= thirty_seconds_ago:
+                                recent_net_records.append((record_time, call_sign))
+                                print(f"收集到近期NET呼叫: {call_sign} (时间: {time_str}, 解析后时间: {record_time})")
                 
-                # 如果有5分钟内的呼叫
-                if recent_net_records:
+                # 收集所有RF来源的记录
+                if source == 'rf' and call_sign:
+                    rf_records.append((time_str, call_sign))
+                    print(f"找到RF来源记录: {call_sign} (时间: {time_str})")
+                    
+                # 收集符合条件的呼叫
+                # 放宽条件：如果是WPSD系统，放宽时间限制和来源限制
+                is_wpsd_system = hasattr(self.pistar_tester, 'is_wpsd') and self.pistar_tester.is_wpsd
+                
+                # 收集符合条件的呼叫
+                if call_sign:
+                    # 标准PI-STAR系统：保持原有条件（一分钟内的net呼叫）
+                    if source == 'net':
+                        # 检查时间是否在一分钟内
+                        if record_time and record_time >= thirty_seconds_ago:
+                            recent_net_records.append((record_time, call_sign))
+                            print(f"收集到近期NET呼叫: {call_sign} (时间: {time_str}, 解析后时间: {record_time})")
+                    
+                    # 收集所有RF来源的记录
+                    if source == 'rf' and call_sign:
+                        rf_records.append((time_str, call_sign))
+                        print(f"找到RF来源记录: {call_sign} (时间: {time_str})")
+                    
+                    # 收集符合条件的呼叫
+                    if call_sign:
+                        # 标准PI-STAR系统：保持原有条件（一分钟内的net呼叫）
+                        if source == 'net':
+                            # 检查时间是否在一分钟内
+                            if record_time and record_time >= thirty_seconds_ago:
+                                recent_net_records.append((record_time, call_sign))
+                                print(f"收集到近期NET呼叫: {call_sign} (时间: {time_str}, 解析后时间: {record_time})")
+
+                
                     # 按时间倒序排序（最新的在前）
                     recent_net_records.sort(reverse=True, key=lambda x: x[0])
                     
                     # 提取呼号
                     call_signs_with_time = [(str(record_time), call_sign) for record_time, call_sign in recent_net_records]
-                    print(f"5分钟内呼叫数量: {len(call_signs_with_time)}")
+                    print(f"半分钟内net呼叫数量: {len(call_signs_with_time)}")
                 else:
-                    print("没有找到5分钟内的呼叫")
+                    print("没有找到半分钟内的net呼叫")
                     
                 print(f"匹配的呼号数量: {len(call_signs_with_time)}")
                 
@@ -1735,9 +1854,10 @@ class RollCallApp:
                         self.alternative_entries[i].delete(0, tk.END)
                         self.alternative_entries[i].insert(0, call_sign)
         except Exception as e:
-            print(f"更新通话记录和备选框时发生错误: {str(e)}")
+            error_msg = str(e)
+            print(f"更新通话记录和备选框时发生错误: {error_msg}")
             # 确保在主线程中显示错误消息
-            self.root.after(0, lambda: messagebox.showerror("更新错误", f"填充呼号到备选框时出错: {str(e)}"))
+            self.root.after(0, lambda: messagebox.showerror("更新错误", f"填充呼号到备选框时出错: {error_msg}"))
     
     def select_walkie_talkie(self):
         """打开对讲机选择对话框，包含品牌型号和最近使用两个标签页"""
@@ -3694,6 +3814,18 @@ class RollCallApp:
             self.call_sign_entry.focus()
             return
         
+        # 检查呼号是否已存在（排除主控行）
+        for child in self.tree.get_children():
+            item = self.tree.item(child)
+            # 跳过主控行
+            if item['values'][0] == "主控":
+                continue
+            # 检查呼号是否已存在
+            if item['values'][1] == call_sign:
+                messagebox.showerror("错误", f"呼号 {call_sign} 已经存在，不能重复记录!")
+                self.call_sign_entry.focus()
+                return
+        
         # 验证接入方式
         if not access_method:
             messagebox.showerror("错误", "接入方式不能为空!")
@@ -3767,7 +3899,7 @@ class RollCallApp:
                 # 主控行不为空或不存在，正常添加记录
                 # 获取当前时间，只显示时分秒（不显示日期）
                 confirm_time_full = datetime.now()  # 完整时间，用于数据库存储
-                confirm_time_display = confirm_time_full.strftime("%H:%M:%S")  # 仅时间，用于显示
+                confirm_time_display = confirm_time_full.strftime("%H:%M")  # 仅时间，用于显示（到分钟）
                 
                 # 添加到记录列表，包含功率、天馈参数、主控呼号和台网
                 record = (
@@ -3845,8 +3977,15 @@ class RollCallApp:
             
             self.conn.commit()
             
-            # 滚动到最后一行
-            self.tree.yview_moveto(1.0)
+            # 滚动到主控行附近，确保总是显示主控行和最新记录
+            # 先更新界面，然后滚动到主控行
+            self.root.update_idletasks()
+            # 查找主控行并滚动到主控行位置
+            for child in self.tree.get_children():
+                item = self.tree.item(child)
+                if item['values'][0] == "主控":
+                    self.tree.see(child)
+                    break
             
             # 清空输入框，准备下一次输入
             self.call_sign_var.set("")
@@ -3990,8 +4129,8 @@ class RollCallApp:
                 print("commit成功")
                 # 清空内存中的记录
                 self.records = []
-                # 重置当前名次
-                self.current_rank = 1
+                # 重置当前名次（使用起始名次）
+                self.current_rank = self.start_rank
                 # 清空表格
                 for item in self.tree.get_children():
                     self.tree.delete(item)
@@ -4073,12 +4212,15 @@ class RollCallApp:
             # 如果不存在，插入空的主控行
             self.tree.insert("", 0, values=("主控", "", "", "", "", "", ""), tags=('master_tag',))
         
+        # 按照确认时间对记录进行排序（从早到晚）
+        self.records.sort(key=lambda x: x[8])  # 索引8是完整时间
+        
         # 更新内存中的记录名次
-        self.current_rank = 1
+        self.current_rank = self.start_rank
         for i, record in enumerate(self.records):
             # 更新记录名次
             updated_record = (
-                i + 1, 
+                i + self.start_rank, 
                 record[1].upper(), 
                 record[2], 
                 record[3], 
@@ -4091,8 +4233,8 @@ class RollCallApp:
                 record[10]  # 台网点名
             )
             self.records[i] = updated_record
-            # 插入记录到表格
-            self.tree.insert("", tk.END, values=(
+            # 插入记录到表格（插入到主控行之后，保持时间顺序）
+            self.tree.insert("", 1, values=(
                 updated_record[0], 
                 updated_record[1], 
                 updated_record[2], 
@@ -4109,14 +4251,70 @@ class RollCallApp:
                 UPDATE roll_call_records 
                 SET rank = ? 
                 WHERE call_sign = ? AND confirm_time = ?
-                ''', (i + 1, record[1], record[8]))
+                ''', (i + self.start_rank, record[1], record[8]))
             except sqlite3.Error as e:
                 self.conn.rollback()
                 messagebox.showerror("数据库错误", f"更新名次失败: {str(e)}")
                 return
         
         self.conn.commit()
-        self.current_rank = len(self.records) + 1
+        self.current_rank = len(self.records) + self.start_rank
+        
+    def set_start_rank(self):
+        """设置起始名次"""
+        # 创建设置对话框
+        start_rank_window = tk.Toplevel(self.root)
+        start_rank_window.title("设置起始名次")
+        # 计算时隙选择框的位置
+        timeslot_x = self.digital_network_frame.winfo_rootx() + 650
+        timeslot_y = self.digital_network_frame.winfo_rooty() + 50
+        
+        # 设置窗口大小和位置
+        start_rank_window.geometry("300x180+{}+{}".format(timeslot_x, timeslot_y))
+        start_rank_window.transient(self.root)
+        start_rank_window.grab_set()
+        
+        # 创建输入框架
+        input_frame = ttk.Frame(start_rank_window, padding="20")
+        input_frame.pack(fill=tk.BOTH, expand=True)
+        
+        # 当前起始名次显示
+        ttk.Label(input_frame, text=f"当前起始名次: {self.start_rank}", font=("SimHei", 10)).pack(pady=5)
+        
+        # 新起始名次输入
+        ttk.Label(input_frame, text="新起始名次:", font=("SimHei", 10)).pack(pady=5)
+        new_start_rank_var = tk.StringVar(value=str(self.start_rank))
+        start_rank_entry = ttk.Entry(input_frame, textvariable=new_start_rank_var, width=10)
+        start_rank_entry.pack(pady=5)
+        start_rank_entry.focus()
+        start_rank_entry.select_range(0, tk.END)
+        
+        def apply_start_rank():
+            """应用新的起始名次"""
+            try:
+                new_rank = int(new_start_rank_var.get().strip())
+                if new_rank < 1:
+                    messagebox.showerror("错误", "起始名次必须大于0")
+                    return
+                
+                self.start_rank = new_rank
+                # 更新当前名次
+                self.current_rank = len(self.records) + self.start_rank
+                messagebox.showinfo("成功", f"起始名次已设置为: {self.start_rank}")
+                start_rank_window.destroy()
+                
+                # 更新所有记录的名次
+                self.update_ranks()
+                
+            except ValueError:
+                messagebox.showerror("错误", "请输入有效的数字")
+        
+        # 按钮框架
+        button_frame = ttk.Frame(start_rank_window)
+        button_frame.pack(pady=10)
+        
+        ttk.Button(button_frame, text="确定", command=apply_start_rank).pack(side=tk.LEFT, padx=5)
+        ttk.Button(button_frame, text="取消", command=start_rank_window.destroy).pack(side=tk.LEFT, padx=5)
         
     def export_records(self):
         if not self.records:
@@ -4253,7 +4451,7 @@ class RollCallApp:
                 master_power = (master_info[4] if len(master_info) > 4 and master_info[4] else "")  # 功率
                 master_antenna = (master_info[5] if len(master_info) > 5 and master_info[5] else "")  # 天馈参数
                 master_method = (master_info[6] if len(master_info) > 6 and master_info[6] else "")  # 接入方式
-                master_time = (master_info[7] if len(master_info) > 7 and master_info[7] else datetime.now().strftime('%H:%M:%S'))  # 时间
+                master_time = (master_info[7] if len(master_info) > 7 and master_info[7] else datetime.now().strftime('%H:%M'))  # 时间
             else:
                 # 如果在树形视图中找不到主控行，尝试从输入框获取（备选方案）
                 master_qth = self.qth_var.get().strip() if hasattr(self, 'qth_var') else ""
@@ -4261,7 +4459,7 @@ class RollCallApp:
                 master_power = self.power_var.get().strip() if hasattr(self, 'power_var') else ""
                 master_antenna = self.antenna_var.get().strip() if hasattr(self, 'antenna_var') else ""
                 master_method = self.access_method_var.get().strip() if hasattr(self, 'access_method_var') else ""
-                master_time = datetime.now().strftime('%H:%M:%S')
+                master_time = datetime.now().strftime('%H:%M')
             
             # 调试信息：打印主控行数据
             print(f"[调试] 主控行数据:")
@@ -4373,7 +4571,7 @@ class RollCallApp:
             master_row_cells[4].text = str(master_info[4] if len(master_info) > 4 and master_info[4] else "")  # 功率
             master_row_cells[5].text = str(master_info[5] if len(master_info) > 5 and master_info[5] else "")  # 天馈参数
             master_row_cells[6].text = str(master_info[6] if len(master_info) > 6 and master_info[6] else "")  # 接入方式
-            master_row_cells[7].text = str(master_info[7] if len(master_info) > 7 and master_info[7] else datetime.now().strftime('%H:%M:%S'))  # 时间
+            master_row_cells[7].text = str(master_info[7] if len(master_info) > 7 and master_info[7] else datetime.now().strftime('%H:%M'))  # 时间
             
             # 设置主控行样式：加粗字体和天蓝色背景
             from docx.shared import RGBColor
@@ -4443,7 +4641,7 @@ class RollCallApp:
                     (master_info[4] if len(master_info) > 4 and master_info[4] else ""),  # 功率
                     (master_info[5] if len(master_info) > 5 and master_info[5] else ""),  # 天馈参数
                     (master_info[6] if len(master_info) > 6 and master_info[6] else ""),  # 接入方式
-                    (master_info[7] if len(master_info) > 7 and master_info[7] else datetime.now().strftime('%H:%M:%S'))  # 时间
+                    (master_info[7] if len(master_info) > 7 and master_info[7] else datetime.now().strftime('%H:%M'))  # 时间
                 ])
             
             # 写入数据
@@ -4865,7 +5063,7 @@ class RollCallApp:
         elements.append(Spacer(1, 12))
         
         # 添加导出日期
-        date_text = Paragraph(f"导出日期: {datetime.now().strftime('%Y年%m月%d日 %H:%M:%S')}", styles['Normal'])
+        date_text = Paragraph(f"导出日期: {datetime.now().strftime('%Y年%m月%d日 %H:%M')}", styles['Normal'])
         date_text.alignment = 1  # 居中
         elements.append(date_text)
         elements.append(Spacer(1, 12))
@@ -4937,7 +5135,7 @@ class RollCallApp:
         title_para.alignment = WD_ALIGN_PARAGRAPH.CENTER
         
         # 添加导出日期 - 宋体11号，整体居中
-        date_text = f"导出日期: {datetime.now().strftime('%Y年%m月%d日 %H:%M:%S')}"
+        date_text = f"导出日期: {datetime.now().strftime('%Y年%m月%d日 %H:%M')}"
         date_para = doc.add_paragraph(date_text)
         date_para.alignment = WD_ALIGN_PARAGRAPH.CENTER
         date_run = date_para.runs[0]
@@ -5073,7 +5271,7 @@ class RollCallApp:
         draw.text(((width - title_width) // 2, margin), title, fill='black', font=font)
         
         # 添加导出日期
-        date_text = f"导出日期: {datetime.now().strftime('%Y年%m月%d日 %H:%M:%S')}"
+        date_text = f"导出日期: {datetime.now().strftime('%Y年%m月%d日 %H:%M')}"
         date_width = draw.textlength(date_text, font=font)
         draw.text(((width - date_width) // 2, margin + 40), date_text, fill='black', font=font)
         
@@ -5184,6 +5382,8 @@ class RollCallApp:
         
         # 创建设置菜单
         settings_menu = tk.Menu(menubar, tearoff=0)
+        settings_menu.add_command(label="快捷键设置", command=self.show_shortcut_settings)
+        settings_menu.add_separator()
         settings_menu.add_command(label="数据同步配置", command=show_api_config_dialog)
         
         # 添加设置菜单到菜单栏
@@ -5209,8 +5409,46 @@ class RollCallApp:
             return m.group(1) if m else "1.0.0"
     
     def manual_check_update(self):
-        # 手动触发检查（避免阻塞UI，放入线程）
-        threading.Thread(target=self._check_update, daemon=True).start()
+        """手动检查更新 - 使用增强版更新机制"""
+        if ClientUpdater is None:
+            # 如果client_updater不可用，使用简化版本
+            threading.Thread(target=self._check_update, daemon=True).start()
+        else:
+            # 使用增强版更新机制
+            threading.Thread(target=self._enhanced_check_update, daemon=True).start()
+    
+    def _enhanced_check_update(self):
+        """增强版更新检查 - 使用client_updater的更新机制"""
+        try:
+            # 创建更新器实例
+            updater = ClientUpdater(
+                current_version=CLIENT_VERSION,
+                update_server_urls=[f"{API_BASE_URL}/api/client/check_update"],
+                root_window=self.root
+            )
+            
+            # 设置日志函数
+            def log_message(message):
+                print(f"[更新日志] {message}")
+            updater.set_log_function(log_message)
+            
+            # 检查更新
+            update_info = updater.check_for_updates()
+            
+            if update_info:
+                # 提示用户有新版本
+                if updater.prompt_update(update_info):
+                    # 启动下载线程
+                    threading.Thread(
+                        target=updater.download_and_update,
+                        args=(update_info.get('download_url', ''),),
+                        daemon=True
+                    ).start()
+            else:
+                self.root.after(0, lambda: messagebox.showinfo("检查更新", "当前已是最新版本"))
+                
+        except Exception as e:
+            self.root.after(0, lambda: messagebox.showerror("检查更新失败", str(e)))
     
     def _check_update(self):
         try:
@@ -5300,6 +5538,400 @@ class RollCallApp:
             # 创建倒计时上传窗口
             self.show_exit_countdown()
         # 如果用户点击"否"，则不执行任何操作，返回程序
+    
+    def load_shortcut_config(self):
+        """加载快捷键配置"""
+        try:
+            config = configparser.ConfigParser()
+            config_file = "app_config.ini"
+            
+            if os.path.exists(config_file):
+                config.read(config_file, encoding='utf-8')
+                if "Shortcuts" in config:
+                    self.shortcuts = dict(config["Shortcuts"])
+                else:
+                    self.shortcuts = DEFAULT_SHORTCUTS.copy()
+                    # 保存默认配置到文件
+                    config["Shortcuts"] = self.shortcuts
+                    with open(config_file, "w", encoding='utf-8') as f:
+                        config.write(f)
+            else:
+                self.shortcuts = DEFAULT_SHORTCUTS.copy()
+                # 保存默认配置到新文件
+                config["Shortcuts"] = self.shortcuts
+                with open(config_file, "w", encoding='utf-8') as f:
+                    config.write(f)
+        except Exception as e:
+            print(f"加载快捷键配置失败: {e}")
+            self.shortcuts = DEFAULT_SHORTCUTS.copy()
+        
+        # 在UI组件创建后更新按钮快捷键显示
+        # 使用after方法确保在UI初始化完成后调用
+        self.root.after(100, self.update_button_shortcuts)
+    
+    def save_shortcut_config(self):
+        """保存快捷键配置"""
+        try:
+            config = configparser.ConfigParser()
+            config_file = "app_config.ini"
+            
+            if os.path.exists(config_file):
+                config.read(config_file, encoding='utf-8')
+            else:
+                config["Settings"] = {"api_base_url": API_BASE_URL}
+            
+            config["Shortcuts"] = self.shortcuts
+            
+            with open(config_file, "w", encoding='utf-8') as f:
+                config.write(f)
+            
+            # 保存成功后更新按钮显示
+            self.update_button_shortcuts()
+            return True
+        except Exception as e:
+            print(f"保存快捷键配置失败: {e}")
+            return False
+    
+    def bind_shortcuts(self):
+        """绑定快捷键"""
+        try:
+            # 解除之前的绑定
+            self.unbind_all_shortcuts()
+            
+            # 动态绑定快捷键 - 根据设置而非硬编码
+            for action, shortcut in self.shortcuts.items():
+                if not shortcut:
+                    continue
+                    
+                # 获取对应的处理方法
+                handler = self._get_shortcut_handler(action)
+                if handler:
+                    self.root.bind(f"<{shortcut}>", handler)
+                    print(f"已绑定快捷键: {action} -> {shortcut}")
+                else:
+                    print(f"警告: 未找到快捷键处理器: {action}")
+                    
+        except Exception as e:
+            print(f"绑定快捷键失败: {e}")
+    
+    def _get_shortcut_handler(self, action):
+        """根据动作名称获取对应的处理方法"""
+        # 动作到处理方法的映射
+        action_handlers = {
+            "fetch_call_sign": lambda e: self.trigger_fetch_call_sign(),
+            "delete_selected": lambda e: self.delete_selected(),
+            "export_records": lambda e: self.export_records(),
+            "clear_history": lambda e: self.clear_history(),
+            "show_history": lambda e: self.show_history(),
+            "search_records": lambda e: self.search_roll_call_records(),
+        }
+        
+        # 处理备选框快捷键
+        if action.startswith("alternative_"):
+            try:
+                index = int(action.split("_")[1]) - 1  # 获取备选框索引（0-4）
+                return lambda e, idx=index: self.trigger_alternative_entry(idx)
+            except (ValueError, IndexError):
+                print(f"警告: 无效的备选框动作: {action}")
+                return None
+        
+        # 返回对应的处理方法
+        return action_handlers.get(action)
+    
+    def unbind_all_shortcuts(self):
+        """解除所有快捷键绑定"""
+        try:
+            for action, shortcut in self.shortcuts.items():
+                if shortcut:
+                    self.root.unbind(f"<{shortcut}>")
+        except Exception as e:
+            print(f"解除快捷键绑定失败: {e}")
+    
+    def trigger_fetch_call_sign(self):
+        """触发抓取呼号功能"""
+        try:
+            # 检查是否已连接盒子（通过检查pistar_tester是否存在）
+            if hasattr(self, 'pistar_tester') and self.pistar_tester is not None:
+                self.pistar_run_test()
+            else:
+                messagebox.showinfo("提示", "抓取呼号功能当前不可用，请先连接数字盒子")
+        except Exception as e:
+            print(f"触发抓取呼号失败: {e}")
+    
+    def trigger_alternative_entry(self, index):
+        """触发备选框快捷键，将对应备选框的呼号填充到主呼号输入框"""
+        try:
+            if hasattr(self, 'alternative_entries') and 0 <= index < len(self.alternative_entries):
+                call_sign = self.alternative_entries[index].get().strip()
+                if call_sign:
+                    self.call_sign_var.set(call_sign)
+                    # 聚焦到主呼号输入框
+                    if hasattr(self, 'call_sign_entry'):
+                        self.call_sign_entry.focus()
+                        # 选中输入框中的文本，方便用户修改
+                        self.call_sign_entry.selection_range(0, tk.END)
+                else:
+                    # 如果备选框为空，显示提示
+                    print(f"备选框 {index + 1} 为空")
+            else:
+                print(f"备选框 {index + 1} 不存在")
+        except Exception as e:
+            print(f"触发备选框快捷键失败: {e}")
+    
+
+    
+    def update_button_shortcuts(self):
+        """更新按钮文本显示快捷键"""
+        try:
+            # 更新抓取呼号按钮
+            if hasattr(self, 'pistar_test_button'):
+                fetch_shortcut = self.shortcuts.get("fetch_call_sign", "")
+                if fetch_shortcut:
+                    original_text = self.pistar_test_button.cget("text").split(" (")[0]
+                    self.pistar_test_button.config(text=f"{original_text} ({fetch_shortcut})")
+            
+            # 更新添加记录按钮
+            if hasattr(self, 'add_button'):
+                add_shortcut = self.shortcuts.get("add_record", "")
+                if add_shortcut:
+                    original_text = self.add_button.cget("text").split(" (")[0]
+                    self.add_button.config(text=f"{original_text} ({add_shortcut})")
+            
+            # 更新删除选中按钮
+            if hasattr(self, 'delete_button'):
+                delete_shortcut = self.shortcuts.get("delete_selected", "")
+                if delete_shortcut:
+                    original_text = self.delete_button.cget("text").split(" (")[0]
+                    self.delete_button.config(text=f"{original_text} ({delete_shortcut})")
+            
+            # 更新生成表单按钮
+            if hasattr(self, 'export_button'):
+                export_shortcut = self.shortcuts.get("export_records", "")
+                if export_shortcut:
+                    original_text = self.export_button.cget("text").split(" (")[0]
+                    self.export_button.config(text=f"{original_text} ({export_shortcut})")
+            
+            # 更新历史记录管理按钮
+            if hasattr(self, 'history_button'):
+                history_shortcut = self.shortcuts.get("show_history", "")
+                if history_shortcut:
+                    original_text = self.history_button.cget("text").split(" (")[0]
+                    self.history_button.config(text=f"{original_text} ({history_shortcut})")
+            
+            # 更新历史点名查询按钮
+            if hasattr(self, 'search_button'):
+                search_shortcut = self.shortcuts.get("search_records", "")
+                if search_shortcut:
+                    original_text = self.search_button.cget("text").split(" (")[0]
+                    self.search_button.config(text=f"{original_text} ({search_shortcut})")
+            
+            # 更新清空历史按钮
+            if hasattr(self, 'clear_history_button'):
+                clear_shortcut = self.shortcuts.get("clear_history", "")
+                if clear_shortcut:
+                    original_text = self.clear_history_button.cget("text").split(" (")[0]
+                    self.clear_history_button.config(text=f"{original_text} ({clear_shortcut})")
+            
+            print("✅ 按钮快捷键显示已更新")
+        except Exception as e:
+            print(f"❌ 更新按钮快捷键显示失败: {e}")
+    
+    def capture_shortcut(self, event, action, var):
+        """捕获快捷键输入"""
+        # 忽略单独的修饰键
+        if event.keysym in ["Control_L", "Control_R", "Alt_L", "Alt_R", "Shift_L", "Shift_R", "Caps_Lock", "Tab"]:
+            return
+        
+        # 构建快捷键字符串
+        parts = []
+        if event.state & 0x4:  # Ctrl
+            parts.append("Control")
+        if event.state & 0x8:  # Alt
+            parts.append("Alt")
+        if event.state & 0x1:  # Shift
+            parts.append("Shift")
+        
+        # 添加主键
+        key = event.keysym
+        if len(key) == 1:  # 单个字符
+            key = key.upper()
+        parts.append(key)
+        
+        # 组合快捷键
+        if len(parts) > 1:
+            shortcut = "-".join(parts)
+        else:
+            shortcut = parts[0]
+        
+        # 设置值
+        var.set(shortcut)
+        
+        # 阻止默认行为
+        return "break"
+    
+    def show_shortcut_settings(self):
+        """显示快捷键设置窗口"""
+        # 创建设置窗口
+        settings_window = tk.Toplevel(self.root)
+        settings_window.title("快捷键设置")
+        settings_window.geometry("700x500")
+        settings_window.resizable(False, False)
+        settings_window.transient(self.root)
+        settings_window.grab_set()
+        
+        # 创建框架
+        main_frame = ttk.Frame(settings_window, padding="20")
+        main_frame.pack(fill=tk.BOTH, expand=True)
+        
+        # 标题
+        title_label = ttk.Label(main_frame, text="快捷键设置", font=("SimHei", 12, "bold"))
+        title_label.grid(row=0, column=0, columnspan=2, pady=(0, 20))
+        
+        # 快捷键映射 - 分为左右两列
+        left_actions = {
+            "fetch_call_sign": "抓取呼号",
+            "delete_selected": "删除选中",
+            "export_records": "生成表单",
+            "clear_history": "清空历史",
+            "show_history": "历史记录管理",
+            "search_records": "历史点名查询"
+        }
+        
+        right_actions = {
+            "alternative_1": "备选框1",
+            "alternative_2": "备选框2",
+            "alternative_3": "备选框3",
+            "alternative_4": "备选框4",
+            "alternative_5": "备选框5"
+        }
+        
+        # 创建左侧框架 - 主要功能快捷键
+        left_frame = ttk.LabelFrame(main_frame, text="主要功能快捷键", padding="10")
+        left_frame.grid(row=1, column=0, padx=(0, 10), sticky="nsew")
+        
+        # 创建右侧框架 - 备选框快捷键
+        right_frame = ttk.LabelFrame(main_frame, text="备选框快捷键", padding="10")
+        right_frame.grid(row=1, column=1, padx=(10, 0), sticky="nsew")
+        
+        # 配置列权重
+        main_frame.grid_columnconfigure(0, weight=1)
+        main_frame.grid_columnconfigure(1, weight=1)
+        
+        # 创建输入框存储变量
+        shortcut_vars = {}
+        
+        # 调试：打印当前快捷键配置
+        print(f"调试：当前快捷键配置: {self.shortcuts}")
+        
+        # 创建左侧快捷键设置
+        left_row = 0
+        for action, name in left_actions.items():
+            # 功能名称标签
+            ttk.Label(left_frame, text=f"{name}:").grid(row=left_row, column=0, padx=5, pady=6, sticky=tk.W)
+            
+            # 快捷键输入框 - 确保正确获取当前配置
+            current_shortcut = self.shortcuts.get(action, "")
+            print(f"调试：{action} -> {name}: '{current_shortcut}'")
+            var = tk.StringVar(value=current_shortcut)
+            shortcut_vars[action] = var
+            shortcut_entry = ttk.Entry(left_frame, textvariable=var, width=15)
+            shortcut_entry.grid(row=left_row, column=1, padx=5, pady=6, sticky=tk.W)
+            
+            # 绑定快捷键捕获事件
+            shortcut_entry.bind("<KeyPress>", lambda e, a=action, v=var: self.capture_shortcut(e, a, v))
+            
+            left_row += 1
+        
+        # 创建右侧备选框快捷键设置
+        right_row = 0
+        for action, name in right_actions.items():
+            # 功能名称标签
+            ttk.Label(right_frame, text=f"{name}:").grid(row=right_row, column=0, padx=5, pady=6, sticky=tk.W)
+            
+            # 快捷键输入框 - 确保正确获取当前配置
+            current_shortcut = self.shortcuts.get(action, "")
+            print(f"调试：{action} -> {name}: '{current_shortcut}'")
+            var = tk.StringVar(value=current_shortcut)
+            shortcut_vars[action] = var
+            shortcut_entry = ttk.Entry(right_frame, textvariable=var, width=15)
+            shortcut_entry.grid(row=right_row, column=1, padx=5, pady=6, sticky=tk.W)
+            
+            # 绑定快捷键捕获事件
+            shortcut_entry.bind("<KeyPress>", lambda e, a=action, v=var: self.capture_shortcut(e, a, v))
+            
+            # 添加快捷键提示
+            ttk.Label(right_frame, text="(数字键1-5)", font=("SimHei", 8), foreground="gray").grid(
+                row=right_row, column=2, padx=5, pady=6, sticky=tk.W)
+            
+            right_row += 1
+        
+        # 添加备选框使用说明
+        help_text = "使用说明：\n" \
+                   "1. 确保处于数字台网模式\n" \
+                   "2. 备选框中有呼号时按F1-F5快速选择\n" \
+                   "3. 呼号将自动填充到主输入框"
+        help_label = ttk.Label(right_frame, text=help_text, font=("SimHei", 9), 
+                               foreground="blue", justify=tk.LEFT)
+        help_label.grid(row=right_row, column=0, columnspan=3, padx=5, pady=(10, 0), sticky=tk.W)
+        
+        # 分隔线
+        ttk.Separator(main_frame, orient='horizontal').grid(row=2, column=0, columnspan=2, sticky='ew', pady=20)
+        
+        # 按钮框架
+        button_frame = ttk.Frame(main_frame)
+        button_frame.grid(row=3, column=0, columnspan=2, pady=10)
+        
+        # 合并所有动作用于恢复默认
+        all_actions = {**left_actions, **right_actions}
+        
+        # 恢复默认按钮
+        def restore_defaults():
+            for action in all_actions.keys():
+                shortcut_vars[action].set(DEFAULT_SHORTCUTS.get(action, ""))
+        
+        ttk.Button(button_frame, text="恢复默认", command=restore_defaults).pack(side=tk.LEFT, padx=5)
+        
+        # 确定按钮
+        def save_settings():
+            # 检查快捷键冲突
+            used_shortcuts = set()
+            for action, var in shortcut_vars.items():
+                shortcut = var.get().strip().upper()
+                if shortcut:
+                    if shortcut in used_shortcuts:
+                        messagebox.showerror("错误", f"快捷键 '{shortcut}' 被重复设置！")
+                        return
+                    used_shortcuts.add(shortcut)
+            
+            # 保存配置
+            for action, var in shortcut_vars.items():
+                shortcut = var.get().strip()
+                if shortcut:
+                    self.shortcuts[action] = shortcut
+                elif action in self.shortcuts:
+                    del self.shortcuts[action]
+            
+            # 保存到配置文件
+            if self.save_shortcut_config():
+                # 重新绑定快捷键
+                self.bind_shortcuts()
+                messagebox.showinfo("成功", "快捷键设置已保存！")
+                settings_window.destroy()
+            else:
+                messagebox.showerror("错误", "保存快捷键设置失败！")
+        
+        ttk.Button(button_frame, text="确定", command=save_settings).pack(side=tk.LEFT, padx=5)
+        
+        # 取消按钮
+        ttk.Button(button_frame, text="取消", command=settings_window.destroy).pack(side=tk.LEFT, padx=5)
+        
+        # 居中窗口
+        settings_window.update_idletasks()
+        width = settings_window.winfo_width()
+        height = settings_window.winfo_height()
+        x = (settings_window.winfo_screenwidth() // 2) - (width // 2)
+        y = (settings_window.winfo_screenheight() // 2) - (height // 2)
+        settings_window.geometry(f"{width}x{height}+{x}+{y}")
             
     def show_exit_countdown(self):
         """显示退出倒计时窗口，并在倒计时期间上传主控呼号数据库"""
@@ -6414,7 +7046,13 @@ def sync_data_with_server():
             pass
 
 
-if __name__ == "__main__":
+def main():
+    """程序入口点，用于打包后的exe文件"""
+    # 检查命令行参数
+    if len(sys.argv) > 1 and "--check-resources" in sys.argv:
+        check_resources()
+        return
+    
     # 先创建主窗口但隐藏
     root = tk.Tk()
     root.withdraw()  # 隐藏主窗口
@@ -6436,4 +7074,69 @@ if __name__ == "__main__":
     # 用户同意，显示主窗口并启动程序
     root.deiconify()  # 显示主窗口
     root.mainloop()
-    # ...
+
+def check_resources():
+    """检查所有必需的资源是否存在"""
+    import os
+    print("检查程序资源...")
+    
+    # 获取程序目录
+    if hasattr(sys, 'frozen'):
+        # 如果是打包后的exe
+        program_dir = os.path.dirname(sys.executable)
+    else:
+        # 如果是源码运行
+        program_dir = os.path.dirname(os.path.abspath(__file__))
+    
+    print(f"程序目录: {program_dir}")
+    
+    # 检查tools目录
+    tools_path = os.path.join(program_dir, 'tools')
+    if os.path.exists(tools_path):
+        print(f"✅ tools目录存在: {tools_path}")
+        tools_files = os.listdir(tools_path)
+        print(f"包含文件: {tools_files}")
+    else:
+        print(f"❌ tools目录不存在: {tools_path}")
+    
+    # 检查配置文件
+    config_path = os.path.join(program_dir, 'app_config.ini')
+    if os.path.exists(config_path):
+        print(f"✅ 配置文件存在: {config_path}")
+        with open(config_path, 'r', encoding='utf-8') as f:
+            config_content = f.read()
+            if "Shortcuts" in config_content:
+                print("✅ 快捷键配置已包含")
+                # 提取并显示快捷键配置
+                import configparser
+                config = configparser.ConfigParser()
+                config.read(config_path, encoding='utf-8')
+                if "Shortcuts" in config:
+                    print("快捷键配置:")
+                    for key, value in config["Shortcuts"].items():
+                        print(f"  {key}: {value}")
+            else:
+                print("❌ 快捷键配置缺失")
+    else:
+        print(f"❌ 配置文件不存在: {config_path}")
+    
+    # 检查数据文件
+    data_path = os.path.join(program_dir, 'city_data.pkl')
+    if os.path.exists(data_path):
+        print(f"✅ 城市数据文件存在: {data_path}")
+    else:
+        print(f"❌ 城市数据文件不存在: {data_path}")
+    
+    # 检查数据库文件
+    db_files = ['call_sign_history.db', 'master_call_sign_library.db']
+    for db_file in db_files:
+        db_path = os.path.join(program_dir, db_file)
+        if os.path.exists(db_path):
+            print(f"✅ 数据库文件存在: {db_path}")
+        else:
+            print(f"❌ 数据库文件不存在: {db_path}")
+    
+    print("资源检查完成")
+
+if __name__ == "__main__":
+    main()
