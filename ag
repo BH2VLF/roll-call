@@ -1,0 +1,53 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+跨平台自动Git工具启动器
+可以从任何位置调用universal_auto_git.py
+"""
+
+import os
+import sys
+import subprocess
+from pathlib import Path
+
+def find_auto_git_script():
+    """查找auto_git脚本位置"""
+    # 当前目录
+    current_dir = Path.cwd()
+    
+    # 查找路径
+    search_paths = [
+        current_dir / 'auto_git.py',
+        current_dir / 'universal_auto_git.py',
+        Path(__file__).parent / 'universal_auto_git.py',
+        Path.home() / 'auto_git.py',
+    ]
+    
+    for script_path in search_paths:
+        if script_path.exists():
+            return script_path
+    
+    return None
+
+def main():
+    # 查找脚本
+    script_path = find_auto_git_script()
+    
+    if not script_path:
+        print("❌ 找不到auto_git脚本")
+        print("💡 请确保universal_auto_git.py在当前目录或PATH中")
+        sys.exit(1)
+    
+    # 执行脚本，传递所有参数
+    try:
+        result = subprocess.run(
+            [sys.executable, str(script_path)] + sys.argv[1:],
+            cwd=Path.cwd()
+        )
+        sys.exit(result.returncode)
+    except Exception as e:
+        print(f"❌ 执行失败: {e}")
+        sys.exit(1)
+
+if __name__ == '__main__':
+    main()
