@@ -11,10 +11,27 @@ import shutil
 import subprocess
 from pathlib import Path
 
+# 导入Git工具
+try:
+    from git_utils import GitUtils, AutoGitContext
+    GIT_AVAILABLE = True
+except ImportError:
+    GIT_AVAILABLE = False
+    print("⚠️ Git工具不可用，跳过自动提交")
+
+# 简单的空上下文管理器
+class nullcontext:
+    def __enter__(self):
+        return self
+    def __exit__(self, *args):
+        pass
+
 def main():
-    print("=" * 60)
-    print("点名软件完整版打包工具")
-    print("=" * 60)
+    # 使用自动Git上下文管理器
+    with AutoGitContext("打包exe文件") if GIT_AVAILABLE else nullcontext():
+        print("=" * 60)
+        print("点名软件完整版打包工具")
+        print("=" * 60)
     
     # 当前目录
     current_dir = Path.cwd()
