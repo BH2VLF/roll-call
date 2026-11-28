@@ -93,3 +93,13 @@ uploads/
 # 更新文件
 updates/
 update_packages/
+
+# 视频/音频等大文件（不上传仓库）
+*.mp4
+*.avi
+*.mov
+*.mkv
+*.flv
+*.wmv
+*.mp3
+*.wav
