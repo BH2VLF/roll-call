@@ -44,8 +44,15 @@ MMDVM_CONNECT_LOG_INTERVAL = 1800    # 同一节点“接入”日志最小间�
 MMDVM_LONG_CONNECT = 300             # 连接超过该时长才记录“断开”（秒）
 CLEANUP_INTERVAL = 600               # 定期清理间隔（秒）
 
+APP_CONNECT_LOG_INTERVAL = 1800      # 点名软件“主控接入”日志最小间隔（秒）
+APP_CONNECT_LOG_TS = {}              # (主控呼号, 来源IP) -> 最近记录时间
+APP_CONNECT_LOG_LOCK = threading.Lock()
+
+RELAY_VERSION = "1.1"                # 中继服务版本号
+
 # 手机点名：页面文件名与允许查询的字段（防止 SQL 注入）
 MOBILE_PAGE = "mobile_roll_call.html"
+SIGNUP_PAGE = "signup.html"
 MOBILE_OPTION_FIELDS = ("qth", "equipment", "power", "antenna", "access_method")
 
 DB_LOCK = threading.Lock()
@@ -158,6 +165,34 @@ def init_db():
             );
             CREATE INDEX IF NOT EXISTS idx_mobile_records_batch
                 ON mobile_records(batch_id, id);
+            CREATE TABLE IF NOT EXISTS signup_sessions (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                title      TEXT NOT NULL,
+                start_at   INTEGER NOT NULL DEFAULT 0,
+                note       TEXT DEFAULT '',
+                capacity   INTEGER NOT NULL DEFAULT 0,
+                status     TEXT NOT NULL DEFAULT 'open',
+                created_by TEXT DEFAULT '',
+                created_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS signup_entries (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id INTEGER NOT NULL,
+                call_sign  TEXT NOT NULL,
+                qth        TEXT DEFAULT '',
+                equipment  TEXT DEFAULT '',
+                created_at INTEGER NOT NULL,
+                UNIQUE(session_id, call_sign)
+            );
+            CREATE INDEX IF NOT EXISTS idx_signup_entries_session
+                ON signup_entries(session_id, id);
+            CREATE TABLE IF NOT EXISTS device_catalog (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                brand      TEXT NOT NULL,
+                model      TEXT NOT NULL,
+                name       TEXT NOT NULL UNIQUE,
+                created_at INTEGER NOT NULL
+            );
             """
         )
         conn.execute("INSERT OR IGNORE INTO library_meta(key, value) VALUES('version', '0')")
@@ -318,6 +353,7 @@ class RelayHandler(BaseHTTPRequestHandler):
             health = {
                 "ok": True,
                 "service": "call-sign-p2p-relay",
+                "version": RELAY_VERSION,
                 "devices": n_dev,
                 "mailbox": n_mail,
                 "time": int(time.time()),
@@ -387,9 +423,17 @@ class RelayHandler(BaseHTTPRequestHandler):
                     "SELECT DISTINCT %s FROM master_call_signs "
                     "WHERE deleted = 0 AND %s IS NOT NULL AND %s != '' ORDER BY %s"
                     % (field, field, field, field)).fetchall()
+                options = [r[0] for r in rows]
+                if field == "equipment":
+                    try:
+                        options += [r[0] for r in conn.execute(
+                            "SELECT name FROM device_catalog WHERE name != ''")]
+                    except sqlite3.Error:
+                        pass
+                    options = sorted(set(options))
             finally:
                 conn.close()
-            self._json(200, {"status": "success", "options": [r[0] for r in rows]})
+            self._json(200, {"status": "success", "options": options})
             return
 
         if path == "/api/mobile_roll_call/export_csv":
@@ -398,6 +442,23 @@ class RelayHandler(BaseHTTPRequestHandler):
 
         if path == "/api/mobile_roll_call/check_data_before_delete":
             self._api_mobile_check_data()
+            return
+
+        # ---------- 场次报名：公开访问 ----------
+        if path in ("/signup", "/signup/"):
+            self._serve_signup_page()
+            return
+
+        if path == "/api/signup/sessions":
+            self._api_signup_list()
+            return
+
+        if path == "/api/signup/options":
+            self._api_signup_options()
+            return
+
+        if path == "/api/signup/lookup":
+            self._api_signup_lookup(query)
             return
 
         if not self._authorized():
@@ -529,6 +590,41 @@ class RelayHandler(BaseHTTPRequestHandler):
             self._api_mobile_delete_tables()
             return
 
+        # 场次报名：HAM 报名（公开）、主控申请/关闭场次（页面内校验口令）
+        if path == "/api/signup/entry":
+            try:
+                body = self._body()
+            except Exception as exc:
+                self._json(400, {"error": "bad json: %s" % exc})
+                return
+            self._api_signup_entry(body)
+            return
+
+        if path in ("/api/signup/sessions", "/api/signup/sessions/close"):
+            try:
+                body = self._body()
+            except Exception as exc:
+                self._json(400, {"error": "bad json: %s" % exc})
+                return
+            if not self._signup_master_ok(body):
+                self._json(403, {"status": "error", "message": "主控口令错误"})
+                return
+            if path.endswith("/close"):
+                self._api_signup_close(body)
+            else:
+                self._api_signup_create(body)
+            return
+
+        # 设备库：手机点名 / 报名页面自行添加品牌+型号
+        if path == "/api/device/add":
+            try:
+                body = self._body()
+            except Exception as exc:
+                self._json(400, {"error": "bad json: %s" % exc})
+                return
+            self._api_device_add(body)
+            return
+
         if not self._authorized():
             self._json(401, {"error": "unauthorized"})
             return
@@ -581,6 +677,10 @@ class RelayHandler(BaseHTTPRequestHandler):
             self._handle_library_sync(body)
             return
 
+        if path == "/api/announce":
+            self._handle_announce(body)
+            return
+
         self._json(404, {"error": "not found"})
 
     # ---------- 手机点名 ----------
@@ -592,7 +692,7 @@ class RelayHandler(BaseHTTPRequestHandler):
         except OSError:
             self._json(404, {"error": "手机点名页面未部署: %s" % MOBILE_PAGE})
             return
-        html = html.replace("{{ version }}", "relay")
+        html = html.replace("{{ version }}", "relay v%s" % RELAY_VERSION)
         body = html.encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -639,6 +739,327 @@ class RelayHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    # ---------- 场次报名 ----------
+    def _serve_signup_page(self):
+        page = _resource_path(SIGNUP_PAGE)
+        try:
+            with open(page, "r", encoding="utf-8") as f:
+                html = f.read()
+        except OSError:
+            self._json(404, {"error": "报名页面未部署: %s" % SIGNUP_PAGE})
+            return
+        html = html.replace("{{ version }}", "relay v%s" % RELAY_VERSION)
+        body = html.encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _signup_master_ok(self, body):
+        """主控操作校验：中继启用口令时必须匹配，未启用时放行"""
+        if not RELAY_TOKEN:
+            return True
+        return str(body.get("token") or "") == RELAY_TOKEN
+
+    def _api_signup_list(self):
+        conn = _connect()
+        try:
+            sessions = conn.execute(
+                "SELECT id, title, start_at, note, capacity, status, created_by, created_at "
+                "FROM signup_sessions ORDER BY status = 'closed', start_at, id").fetchall()
+            entries = conn.execute(
+                "SELECT session_id, call_sign, qth, equipment, created_at "
+                "FROM signup_entries ORDER BY id").fetchall()
+        finally:
+            conn.close()
+        grouped = {}
+        for r in entries:
+            grouped.setdefault(r["session_id"], []).append({
+                "call_sign": r["call_sign"], "qth": r["qth"] or "",
+                "equipment": r["equipment"] or "", "created_at": r["created_at"],
+            })
+        data = []
+        for s in sessions:
+            item = dict(s)
+            item["entries"] = grouped.get(s["id"], [])
+            data.append(item)
+        self._json(200, {"status": "success", "server_time": int(time.time()),
+                         "sessions": data})
+
+    def _api_signup_create(self, body):
+        title = str(body.get("title") or "").strip()
+        note = str(body.get("note") or "").strip()
+        created_by = str(body.get("created_by") or "").strip().upper()
+        start_raw = body.get("start_at")
+        try:
+            capacity = max(0, int(body.get("capacity") or 0))
+        except (TypeError, ValueError):
+            capacity = 0
+
+        if not title:
+            self._json(400, {"status": "error", "message": "场次名称不能为空"})
+            return
+
+        start_at = 0
+        if isinstance(start_raw, (int, float)) and start_raw > 0:
+            start_at = int(start_raw)
+        elif isinstance(start_raw, str) and start_raw.strip():
+            text = start_raw.strip().replace("T", " ")
+            for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%d %H:%M:%S"):
+                try:
+                    start_at = int(time.mktime(time.strptime(text, fmt)))
+                    break
+                except ValueError:
+                    continue
+            if not start_at:
+                self._json(400, {"status": "error",
+                                 "message": "开始时间格式应为 YYYY-MM-DD HH:MM"})
+                return
+
+        now = int(time.time())
+        with DB_LOCK:
+            conn = _connect()
+            try:
+                cursor = conn.execute(
+                    "INSERT INTO signup_sessions(title, start_at, note, capacity, status, "
+                    "created_by, created_at) VALUES (?, ?, ?, ?, 'open', ?, ?)",
+                    (title, start_at, note, capacity, created_by, now))
+                conn.commit()
+                session_id = cursor.lastrowid
+            finally:
+                conn.close()
+        log("场次报名: 主控 %s 申请场次《%s》开始=%s 名额=%s"
+            % (created_by or "-", title,
+               time.strftime("%Y-%m-%d %H:%M", time.localtime(start_at)) if start_at else "待定",
+               capacity or "不限"))
+        self._json(200, {"status": "success", "message": "场次已创建", "session_id": session_id})
+
+    def _api_signup_close(self, body):
+        try:
+            session_id = int(body.get("session_id") or 0)
+        except (TypeError, ValueError):
+            session_id = 0
+        with DB_LOCK:
+            conn = _connect()
+            try:
+                row = conn.execute("SELECT title FROM signup_sessions WHERE id = ?",
+                                   (session_id,)).fetchone()
+                if not row:
+                    self._json(404, {"status": "error", "message": "场次不存在"})
+                    return
+                conn.execute("UPDATE signup_sessions SET status = 'closed' WHERE id = ?",
+                             (session_id,))
+                conn.commit()
+            finally:
+                conn.close()
+        log("场次报名: 关闭场次《%s》" % row["title"])
+        self._json(200, {"status": "success", "message": "场次已关闭报名"})
+
+    def _client_db_path(self):
+        """查找点名软件呼号库（中继与主控同机时可直接读取）"""
+        base = _base_dir()
+        parent = os.path.dirname(base)
+        for candidate in (
+            os.path.join(base, "call_sign_history.db"),
+            os.path.join(parent, "call_sign_history.db"),
+            os.path.join(parent, "dist", "call_sign_history.db"),
+        ):
+            if os.path.exists(candidate):
+                return candidate
+        return None
+
+    def _api_signup_options(self):
+        """QTH / 设备候选值：合并中继点名记录与主控呼号库"""
+        qth, equipment = set(), set()
+
+        conn = _connect()
+        try:
+            for r in conn.execute(
+                    "SELECT DISTINCT qth FROM mobile_records WHERE qth IS NOT NULL AND qth <> ''"):
+                qth.add(str(r[0]).strip())
+            for r in conn.execute(
+                    "SELECT DISTINCT equipment FROM mobile_records "
+                    "WHERE equipment IS NOT NULL AND equipment <> ''"):
+                equipment.add(str(r[0]).strip())
+            for r in conn.execute(
+                    "SELECT DISTINCT qth FROM signup_entries WHERE qth IS NOT NULL AND qth <> ''"):
+                qth.add(str(r[0]).strip())
+            for r in conn.execute(
+                    "SELECT DISTINCT equipment FROM signup_entries "
+                    "WHERE equipment IS NOT NULL AND equipment <> ''"):
+                equipment.add(str(r[0]).strip())
+            for r in conn.execute("SELECT name FROM device_catalog WHERE name <> ''"):
+                equipment.add(str(r[0]).strip())
+        finally:
+            conn.close()
+
+        db = self._client_db_path()
+        if db:
+            try:
+                client = sqlite3.connect(db, timeout=5)
+                try:
+                    for table in ("call_sign_library", "call_signs", "roll_call_records"):
+                        try:
+                            qth.update(str(r[0]).strip() for r in client.execute(
+                                "SELECT DISTINCT qth FROM %s WHERE qth IS NOT NULL AND qth <> ''" % table))
+                            equipment.update(str(r[0]).strip() for r in client.execute(
+                                "SELECT DISTINCT equipment FROM %s "
+                                "WHERE equipment IS NOT NULL AND equipment <> ''" % table))
+                        except sqlite3.Error:
+                            continue
+                    try:
+                        equipment.update(str(r[0]).strip() for r in client.execute(
+                            "SELECT DISTINCT model FROM walkie_talkies "
+                            "WHERE model IS NOT NULL AND model <> ''"))
+                    except sqlite3.Error:
+                        pass
+                finally:
+                    client.close()
+            except sqlite3.Error:
+                pass
+
+        self._json(200, {"status": "success", "qth": sorted(qth),
+                         "equipment": sorted(equipment)})
+
+    def _api_signup_lookup(self, query):
+        """按呼号带出最近使用的 QTH / 设备"""
+        call_sign = (query.get("call_sign") or [""])[0].strip().upper()
+        if not call_sign:
+            self._json(400, {"status": "error", "message": "呼号不能为空"})
+            return
+        qth, equipment, source = "", "", ""
+
+        db = self._client_db_path()
+        if db:
+            try:
+                client = sqlite3.connect(db, timeout=5)
+                try:
+                    for table in ("call_sign_library", "call_signs", "roll_call_records"):
+                        try:
+                            row = client.execute(
+                                "SELECT qth, equipment FROM %s WHERE UPPER(call_sign) = ? "
+                                "ORDER BY id DESC LIMIT 1" % table, (call_sign,)).fetchone()
+                        except sqlite3.Error:
+                            continue
+                        if row and (row[0] or row[1]):
+                            qth = (row[0] or "").strip()
+                            equipment = (row[1] or "").strip()
+                            source = "呼号库" if table != "roll_call_records" else "点名记录"
+                            break
+                finally:
+                    client.close()
+            except sqlite3.Error:
+                pass
+
+        if not qth and not equipment:
+            conn = _connect()
+            try:
+                row = conn.execute(
+                    "SELECT qth, equipment FROM mobile_records WHERE UPPER(call_sign) = ? "
+                    "ORDER BY id DESC LIMIT 1", (call_sign,)).fetchone()
+                if not row:
+                    row = conn.execute(
+                        "SELECT qth, equipment FROM signup_entries WHERE UPPER(call_sign) = ? "
+                        "ORDER BY id DESC LIMIT 1", (call_sign,)).fetchone()
+            finally:
+                conn.close()
+            if row:
+                qth = (row["qth"] or "").strip()
+                equipment = (row["equipment"] or "").strip()
+                source = "历史报名"
+
+        self._json(200, {"status": "success", "call_sign": call_sign,
+                         "qth": qth, "equipment": equipment, "source": source})
+
+    def _api_device_add(self, body):
+        """新增设备型号（品牌 + 型号），写入中继设备库供两个页面选择"""
+        brand = str(body.get("brand") or "").strip()
+        model = str(body.get("model") or "").strip()
+        if not brand or not model:
+            self._json(400, {"status": "error", "message": "品牌和型号不能为空"})
+            return
+        name = "%s-%s" % (brand, model)
+        now_ms = int(time.time() * 1000)
+        conn = _connect()
+        try:
+            conn.execute(
+                "INSERT OR IGNORE INTO device_catalog(brand, model, name, created_at) "
+                "VALUES (?, ?, ?, ?)", (brand, model, name, now_ms))
+            conn.commit()
+        finally:
+            conn.close()
+        log("设备库新增: %s" % name)
+        self._json(200, {"status": "success", "name": name})
+
+    def _api_signup_entry(self, body):
+        try:
+            session_id = int(body.get("session_id") or 0)
+        except (TypeError, ValueError):
+            session_id = 0
+        call_sign = str(body.get("call_sign") or "").strip().upper()
+        qth = str(body.get("qth") or "").strip()
+        equipment = str(body.get("equipment") or "").strip()
+
+        if not session_id:
+            self._json(400, {"status": "error", "message": "请选择要报名的场次"})
+            return
+        if not call_sign:
+            self._json(400, {"status": "error", "message": "呼号不能为空"})
+            return
+        if not qth:
+            self._json(400, {"status": "error", "message": "QTH不能为空"})
+            return
+        if not equipment:
+            self._json(400, {"status": "error", "message": "设备不能为空"})
+            return
+
+        now = int(time.time())
+        with DB_LOCK:
+            conn = _connect()
+            try:
+                session = conn.execute(
+                    "SELECT id, title, status, capacity FROM signup_sessions WHERE id = ?",
+                    (session_id,)).fetchone()
+                if not session:
+                    self._json(404, {"status": "error", "message": "场次不存在"})
+                    return
+                if session["status"] != "open":
+                    self._json(403, {"status": "error", "message": "该场次已关闭报名"})
+                    return
+                exists = conn.execute(
+                    "SELECT 1 FROM signup_entries WHERE session_id = ? AND call_sign = ?",
+                    (session_id, call_sign)).fetchone()
+                if exists:
+                    self._json(409, {"status": "error", "message": "该呼号已报名本场次"})
+                    return
+                if session["capacity"] and conn.execute(
+                        "SELECT COUNT(*) FROM signup_entries WHERE session_id = ?",
+                        (session_id,)).fetchone()[0] >= session["capacity"]:
+                    self._json(403, {"status": "error", "message": "本场次报名人数已满"})
+                    return
+                conn.execute(
+                    "INSERT INTO signup_entries(session_id, call_sign, qth, equipment, created_at) "
+                    "VALUES (?, ?, ?, ?, ?)", (session_id, call_sign, qth, equipment, now))
+                # 报名数据直接写入中继主控呼号库，主控点名软件同步后即可使用最新QTH/设备
+                now_ms = int(time.time() * 1000)
+                conn.execute(
+                    "INSERT INTO master_call_signs(call_sign, qth, equipment, updated_at, "
+                    "device_id, deleted) VALUES(?,?,?,?,?,0) "
+                    "ON CONFLICT(call_sign) DO UPDATE SET qth=excluded.qth, "
+                    "equipment=excluded.equipment, updated_at=excluded.updated_at, "
+                    "device_id=excluded.device_id, deleted=0",
+                    (call_sign, qth, equipment, now_ms, "relay-signup"))
+                _bump_library_version(conn)
+                conn.commit()
+            finally:
+                conn.close()
+        log("场次报名: %s 报名《%s》QTH=%s 设备=%s（已写入中继呼号库）"
+            % (call_sign, session["title"], qth, equipment))
+        self._json(200, {"status": "success", "message": "报名成功",
+                         "session_id": session_id, "call_sign": call_sign})
 
     def _api_mobile_submit(self, body):
         ranking = str(body.get("ranking") or "").strip()
@@ -700,6 +1121,23 @@ class RelayHandler(BaseHTTPRequestHandler):
                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (batch, ranking, current_time, call_sign, qth, equipment, power, antenna,
                      access_method, remarks, self.client_address[0], now))
+                # 点名数据同步写入中继主控呼号库，主控点名软件同步后即为最新信息
+                conn.execute(
+                    "INSERT INTO master_call_signs(call_sign, qth, equipment, power, antenna, "
+                    "access_method, updated_at, device_id, deleted) "
+                    "VALUES(?,?,?,?,?,?,?,?,0) "
+                    "ON CONFLICT(call_sign) DO UPDATE SET qth=excluded.qth, "
+                    "equipment=excluded.equipment, "
+                    "power=CASE WHEN excluded.power <> '' THEN excluded.power "
+                    "ELSE master_call_signs.power END, "
+                    "antenna=CASE WHEN excluded.antenna <> '' THEN excluded.antenna "
+                    "ELSE master_call_signs.antenna END, "
+                    "access_method=CASE WHEN excluded.access_method <> '' THEN excluded.access_method "
+                    "ELSE master_call_signs.access_method END, "
+                    "updated_at=excluded.updated_at, device_id=excluded.device_id, deleted=0",
+                    (call_sign, qth, equipment, power, antenna, access_method,
+                     int(time.time() * 1000), "mobile-roll-call"))
+                _bump_library_version(conn)
                 conn.commit()
                 record_id = cursor.lastrowid
                 batch_id = batch
@@ -712,7 +1150,7 @@ class RelayHandler(BaseHTTPRequestHandler):
             message = "主控签到成功！"
         else:
             message = "点名成功！"
-        log("手机点名: 呼号=%s 名次=%s 设备=%s 批次=%s"
+        log("手机点名: 呼号=%s 名次=%s 设备=%s 批次=%s（已写入中继呼号库）"
             % (call_sign, ranking, equipment, batch_id))
         self._json(200, {
             "status": "success",
@@ -990,6 +1428,29 @@ class RelayHandler(BaseHTTPRequestHandler):
         self._json(200, {"ok": True, "public_ip": public_ip, "peers": peers})
         # 设备每 30 秒自动注册一次，属于例行动作，默认不显示
         detail("设备注册: %s (%s) 公网 %s" % (device_id[:8], body.get("device_name") or "", public_ip))
+
+    def _handle_announce(self, body):
+        """点名软件在主控呼号确认后登记一次，中继日志显示接入提示"""
+        callsign = (body.get("callsign") or "").strip().upper()
+        if not callsign:
+            self._json(400, {"error": "callsign required"})
+            return
+        device_name = (body.get("device_name") or "").strip() or "未知设备"
+        public_ip = self.client_address[0]
+        key = (callsign, public_ip)
+        now = time.time()
+        text = "点名软件接入: 主控 %s（%s）%s" % (callsign, device_name, public_ip)
+        with APP_CONNECT_LOG_LOCK:
+            if now - APP_CONNECT_LOG_TS.get(key, 0) >= APP_CONNECT_LOG_INTERVAL:
+                APP_CONNECT_LOG_TS[key] = now
+                show = True
+            else:
+                show = False
+        if show:
+            log(text)
+        else:
+            detail(text)
+        self._json(200, {"ok": True})
 
     def _handle_punch(self, body):
         device_id = (body.get("device_id") or "").strip()
@@ -1474,7 +1935,8 @@ def main():
         MMDVM_RELAY.start()
 
     httpd = RelayHTTPServer((args.host, args.port), RelayHandler)
-    log("中继服务已启动: http://%s:%d  数据文件: %s" % (args.host, args.port, DB_PATH))
+    log("中继服务已启动: v%s  http://%s:%d  数据文件: %s" % (
+        RELAY_VERSION, args.host, args.port, DB_PATH))
     log("健康检查: http://127.0.0.1:%d/health" % args.port)
     log("访问令牌: %s" % ("已启用（桌面端需配置 relay_token）" if RELAY_TOKEN else "未启用"))
     try:

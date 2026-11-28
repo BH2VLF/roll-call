@@ -3,27 +3,18 @@ import sys
 import os
 import io
 
+# 打包后 __file__ 指向 PyInstaller 临时解包目录，数据库必须放在 exe 同目录
+if getattr(sys, 'frozen', False):
+    APP_DIR = os.path.dirname(os.path.abspath(sys.executable))
+else:
+    APP_DIR = os.path.dirname(os.path.abspath(__file__))
+
 # 添加tools目录到Python路径
 sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'tools'))
 
 from tkinter import ttk, messagebox, filedialog
 from datetime import datetime, timedelta
 import sqlite3
-import re
-
-# 修复 Python 3.12+ SQLite datetime 弃用警告
-def adapt_datetime(dt):
-    """适配 datetime 对象到 SQLite"""
-    return dt.isoformat()
-
-def convert_datetime(val):
-    """从 SQLite 转换 datetime 对象"""
-    return datetime.fromisoformat(val.decode())
-
-# 注册适配器
-sqlite3.register_adapter(datetime, adapt_datetime)
-sqlite3.register_converter("DATETIME", convert_datetime)
-
 import re
 import pickle
 import configparser
@@ -32,6 +23,9 @@ import requests
 import hashlib
 import time
 import csv
+import socket
+import webbrowser
+from concurrent.futures import ThreadPoolExecutor, as_completed
 # 用于PDF导出的库
 from reportlab.lib.pagesizes import letter
 from reportlab.lib.styles import getSampleStyleSheet
@@ -53,6 +47,12 @@ try:
 except ImportError:
     # 如果client_updater不存在，使用简化版本
     ClientUpdater = None
+
+# 导入 P2P 同步模块（可选，缺失时不影响主程序）
+try:
+    from p2p_sync import P2PSyncEngine
+except ImportError:
+    P2PSyncEngine = None
 
 
 # 尝试从配置文件读取API_BASE_URL
@@ -83,28 +83,7 @@ def load_api_base_url():
 API_BASE_URL = load_api_base_url()
 
 # 客户端版本号
-CLIENT_VERSION = "1.11"
-
-# 默认快捷键配置
-DEFAULT_SHORTCUTS = {
-    "fetch_call_sign": "ESC",
-    "delete_selected": "Delete",
-    "export_records": "F6",
-    "clear_history": "F9",
-    "show_history": "F7",
-    "search_records": "F8",
-    "alternative_1": "F1",
-    "alternative_2": "F2",
-    "alternative_3": "F3",
-    "alternative_4": "F4",
-    "alternative_5": "F5"
-}
-
-def main():
-    """程序入口点，用于打包后的exe文件"""
-    root = tk.Tk()
-    app = RollCallApp(root)
-    root.mainloop()
+CLIENT_VERSION = "2.1"
 
 class RollCallApp:
     def __init__(self, root):
@@ -113,14 +92,28 @@ class RollCallApp:
         self.root.geometry("1200x600")
         self.root.minsize(1024, 768)
         
-        # 当点击窗口关闭按钮时，显示提示信息
-        self.root.protocol("WM_DELETE_WINDOW", self.on_window_close)
+        # 点击窗口关闭按钮时与“结束”按钮功能一致
+        self.root.protocol("WM_DELETE_WINDOW", self.on_exit)
         
         # 创建菜单
         self.create_menu()
         
         # 初始化数据库
         self.init_database()
+        
+        # P2P 同步引擎（可选，按 app_config.ini 的 [P2P] 配置启动）
+        self.p2p_engine = None
+        self.p2p_status = {}
+        self.init_p2p_sync()
+        
+        # 抓取参数（最短通话时长/最近通话窗口），可由主控通过“抓取参数”修改
+        self.grab_min_duration = 3
+        self.grab_window_minutes = 3
+        self._load_grab_settings()
+        
+        # 呼号库与中继的汇聚同步（可选，依赖 [P2P] relay_url；确认台网后按主控呼号库启动）
+        self.master_lib_sync = None
+        self.master_lib_sync_target = ""
         
         # 初始化城市数据
         self.init_city_data()
@@ -138,11 +131,15 @@ class RollCallApp:
         
         # 数据存储
         self.records = []
+        # 手机点名（中继）会话
+        self.mobile_batch_id = ""
+        self.mobile_last_id = 0
+        self.mobile_polling = False
+        self.mobile_poll_interval = 15000  # 毫秒
         self.start_rank = 1  # 自定义起始名次
         self.current_rank = self.start_rank
         self.qth_pinyin_converting = False  # 防止转换循环的标志
         self.qth_updating = False  # 防止QTH更新循环的标志
-        self.qth_dropdown = None  # QTH下拉选择框
         self.qth_dropdown = None  # QTH下拉选择框
         self.updating_call_sign = False  # 防止呼号更新循环的标志
         self.updating_access_method = False  # 防止接入方式更新循环的标志
@@ -161,24 +158,10 @@ class RollCallApp:
             "9": "短波FM" 
         }
         
-        # 快捷键配置
-        self.load_shortcut_config()
-        
         # 创建主框架
-        # 创建主标签页控件（隐藏）
-        self.notebook = ttk.Notebook(root)
-        # 隐藏标签页
-        style = ttk.Style()
-        style.layout('TNotebook.Tab', [])
-        self.notebook.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
+        self.main_frame = ttk.Frame(root, padding="10")
+        self.main_frame.pack(fill=tk.BOTH, expand=True)
         
-        # 创建主界面标签页
-        self.main_frame = ttk.Frame(self.notebook)
-        self.notebook.add(self.main_frame, text="")
-        
-
-        
-        # 在主框架中创建原有内容
         # 创建台网点名输入区域
         self.create_station_name_frame()
         
@@ -204,21 +187,34 @@ class RollCallApp:
         # 添加版权信息（新增）
         self.copyright_label = ttk.Label(
             self.main_frame, 
-            text="版权所有 © 国服8601   开发者 BH2VLF", 
+            text="版权及开发 BH2VLF", 
             font=("SimHei", 9, "italic"),
             foreground="#888888",
             cursor="hand2"  # 鼠标悬停时显示手型光标
         )
         self.copyright_label.pack(side=tk.BOTTOM, pady=5)
         
+        # P2P 同步状态指示灯（点击打开详细状态窗口）
+        p2p_bar = ttk.Frame(self.main_frame)
+        p2p_bar.pack(side=tk.BOTTOM, fill=tk.X)
+        self.p2p_status_canvas = tk.Canvas(p2p_bar, width=16, height=16, highlightthickness=0,
+                                           bg=ttk.Style().lookup("TFrame", "background"))
+        self.p2p_status_canvas.create_oval(2, 2, 14, 14, fill="#888888", outline="", tags="dot")
+        self.p2p_status_canvas.pack(side=tk.LEFT, padx=(6, 6))
+        self.p2p_status_label = ttk.Label(
+            p2p_bar, text="P2P: 未启用",
+            font=("SimHei", 9), foreground="#888888", cursor="hand2")
+        self.p2p_status_label.pack(side=tk.LEFT)
+        self.p2p_status_canvas.bind("<Button-1>", lambda e: self.show_p2p_status())
+        self.p2p_status_label.bind("<Button-1>", lambda e: self.show_p2p_status())
+        # 初始刷新一次
+        self._update_p2p_status_light()
+        
         # 初始化点击计数器
         self.copyright_click_count = 0
         
         # 绑定点击事件
         self.copyright_label.bind("<Button-1>", self.on_copyright_click)
-        
-        # 绑定快捷键
-        self.bind_shortcuts()
     
     def create_station_name_frame(self):
         """创建台网点名输入区域"""
@@ -305,14 +301,11 @@ class RollCallApp:
                 if self.digital_network_frame.winfo_manager() == '':
                     # 获取主框架中的所有子组件
                     children = list(self.main_frame.children.values())
-                    # 查找台网信息框架和输入框架
-                    station_frame = None
+                    # 查找输入框架
                     input_frame = None
                     
                     for child in children:
-                        if isinstance(child, ttk.LabelFrame) and child['text'] == "台网信息":
-                            station_frame = child
-                        elif hasattr(self, 'input_frame') and child == self.input_frame:
+                        if hasattr(self, 'input_frame') and child == self.input_frame:
                             input_frame = child
                     
                     # 如果找到了输入框架，就在它之前放置抓取盒子区域
@@ -344,7 +337,7 @@ class RollCallApp:
         db_status = ""
         try:
             # 创建数据库连接 (以主控呼号为文件名)
-            db_filename = f"{operator_call_sign}.db"
+            db_filename = os.path.join(APP_DIR, f"{operator_call_sign}.db")
             # 连接数据库，若不存在则创建
             operator_conn = sqlite3.connect(db_filename)
             operator_cursor = operator_conn.cursor()
@@ -376,7 +369,7 @@ class RollCallApp:
             
             # 从 call_sign_history.db 同步设备表数据
             try:
-                history_conn = sqlite3.connect(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'call_sign_history.db'))
+                history_conn = sqlite3.connect(os.path.join(APP_DIR, 'call_sign_history.db'))
                 history_cursor = history_conn.cursor()
                 
                 # 获取所有设备数据
@@ -406,6 +399,12 @@ class RollCallApp:
         except sqlite3.Error as e:
             messagebox.showerror("数据库错误", f"创建上传数据库失败: {str(e)}")
             # 即使数据库创建失败，仍然继续显示确认信息
+        
+        # 呼号库汇聚：把当前主控呼号库接入中继同步
+        self.start_library_sync(operator_call_sign)
+
+        # 手机点名：在中继开启当前点名批次
+        self.start_mobile_session(operator_call_sign, station_name)
         
         # 更新主控行
         self.update_master_row()
@@ -507,7 +506,6 @@ class RollCallApp:
                         try:
                             # 尝试从城市名称提取声母
                             # 这里假设有一个简单的声母提取方法
-                            city_name_without_suffix = city.replace("市", "").replace("自治州", "").replace("地区", "")
                             # 简单实现：取每个汉字拼音的第一个字母
                             # 注意：这是一个简化实现，实际应用中可能需要更复杂的拼音转换库
                             syllables = re.findall(r'[a-zA-Zāáǎàēéěèīíǐìōóǒòūúǔùǖǘǚǜü]+', city_base)
@@ -579,7 +577,8 @@ class RollCallApp:
         """初始化SQLite数据库（本地数据库），包含功率字段"""
         try:
             # 连接本地数据库，若不存在则创建
-            self.conn = sqlite3.connect(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'call_sign_history.db'))
+            self.history_db_path = os.path.join(APP_DIR, 'call_sign_history.db')
+            self.conn = sqlite3.connect(self.history_db_path)
             self.cursor = self.conn.cursor()
             
             # 检查admin表是否存在
@@ -682,31 +681,6 @@ class RollCallApp:
             )
             ''')
             
-            # 创建API密码管理表
-            self.cursor.execute('''
-            CREATE TABLE IF NOT EXISTS api_passwords (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                password_type TEXT UNIQUE NOT NULL,
-                password_hash TEXT NOT NULL,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )
-            ''')
-            
-            # 初始化API密码（如果不存在）
-            self.cursor.execute("SELECT COUNT(*) FROM api_passwords")
-            count = self.cursor.fetchone()[0]
-            if count == 0:
-                # 初始化管理员密码
-                admin_password_hash = hashlib.sha256('admin123'.encode()).hexdigest()
-                self.cursor.execute("INSERT INTO api_passwords (password_type, password_hash) VALUES (?, ?)", 
-                                  ('admin', admin_password_hash))
-                
-                # 初始化上传密码
-                upload_password_hash = hashlib.sha256('upload123'.encode()).hexdigest()
-                self.cursor.execute("INSERT INTO api_passwords (password_type, password_hash) VALUES (?, ?)", 
-                                  ('upload', upload_password_hash))
-            
             # 如果表已存在，添加功率字段（兼容旧版本）
             try:
                 self.cursor.execute("ALTER TABLE roll_call_records ADD COLUMN power TEXT")
@@ -759,7 +733,7 @@ class RollCallApp:
         """在软件登录时同步主数据库到客户端数据库"""
         try:
             # 检查主数据库是否存在
-            master_db_path = "master_call_sign_library.db"
+            master_db_path = os.path.join(APP_DIR, "master_call_sign_library.db")
             if not os.path.exists(master_db_path):
                 print("主数据库不存在，跳过同步")
                 return
@@ -769,50 +743,6 @@ class RollCallApp:
             
         except Exception as e:
             print(f"登录时同步数据库失败: {str(e)}")
-    
-    def get_api_password(self, password_type):
-        """从数据库获取API密码（明文）"""
-        try:
-            self.cursor.execute("SELECT password_hash FROM api_passwords WHERE password_type = ?", (password_type,))
-            result = self.cursor.fetchone()
-            if result:
-                # 这里返回的是hash值，实际使用时需要验证
-                return result[0]
-            return None
-        except Exception as e:
-            print(f"获取API密码失败: {str(e)}")
-            return None
-    
-    def verify_api_password(self, password_type, input_password):
-        """验证API密码"""
-        try:
-            stored_hash = self.get_api_password(password_type)
-            if stored_hash:
-                input_hash = hashlib.sha256(input_password.encode()).hexdigest()
-                return input_hash == stored_hash
-            return False
-        except Exception as e:
-            print(f"验证API密码失败: {str(e)}")
-            return False
-    
-    def update_api_password(self, password_type, new_password):
-        """更新API密码"""
-        try:
-            new_hash = hashlib.sha256(new_password.encode()).hexdigest()
-            self.cursor.execute("UPDATE api_passwords SET password_hash = ?, updated_at = CURRENT_TIMESTAMP WHERE password_type = ?", 
-                              (new_hash, password_type))
-            self.conn.commit()
-            return True
-        except Exception as e:
-            print(f"更新API密码失败: {str(e)}")
-            return False
-    
-    def get_upload_password(self):
-        """获取上传密码（明文，用于API调用）"""
-        # 这里需要从数据库获取明文密码，但数据库中存储的是hash
-        # 为了保持兼容性，暂时返回默认密码
-        # 在实际应用中，应该有一个密码管理界面来设置密码
-        return 'upload123'
     
     def get_admin_password(self):
         """获取管理员密码（明文，用于API调用）"""
@@ -1051,33 +981,34 @@ class RollCallApp:
         button_frame = ttk.Frame(self.main_frame, padding="10")
         button_frame.pack(fill=tk.X, pady=5)
         
-        # 添加按钮 - 已隐藏
-        # self.add_button = ttk.Button(button_frame, text="添加记录", command=self.add_record)
-        # self.add_button.pack(side=tk.LEFT, padx=5)
+        # 添加按钮
+        self.add_button = ttk.Button(button_frame, text="添加记录", command=self.add_record)
+        self.add_button.pack(side=tk.LEFT, padx=5)
         
         # 删除选中按钮
-        self.delete_button = ttk.Button(button_frame, text="删除选中 (Del)", command=self.delete_selected)
+        self.delete_button = ttk.Button(button_frame, text="删除选中", command=self.delete_selected)
         self.delete_button.pack(side=tk.LEFT, padx=5)
         
         # 生成表单按钮
-        self.export_button = ttk.Button(button_frame, text="生成表单 (F7)", command=self.export_records)
+        self.export_button = ttk.Button(button_frame, text="生成表单", command=self.export_records)
         self.export_button.pack(side=tk.LEFT, padx=5)
         
         # 历史记录管理按钮
-        self.history_button = ttk.Button(button_frame, text="历史记录管理 (F9)", command=self.show_history)
+        self.history_button = ttk.Button(button_frame, text="历史记录管理", command=self.show_history)
         self.history_button.pack(side=tk.LEFT, padx=5)
         
         # 历史点名查询按钮
-        self.search_button = ttk.Button(button_frame, text="历史点名查询 (F10)", command=self.search_roll_call_records)
+        self.search_button = ttk.Button(button_frame, text="历史点名查询", command=self.search_roll_call_records)
         self.search_button.pack(side=tk.LEFT, padx=5)
         
         # 清空历史按钮
-        self.clear_history_button = ttk.Button(button_frame, text="清空历史 (F8)", command=self.clear_history)
+        self.clear_history_button = ttk.Button(button_frame, text="清空历史", command=self.clear_history)
         self.clear_history_button.pack(side=tk.LEFT, padx=5)
         
         # 修改管理员密码按钮 - 默认隐藏，通过点击6次版权信息显示
         self.change_password_button = ttk.Button(button_frame, text="修改管理员密码", command=self.change_admin_password)
-        self.api_password_button = ttk.Button(button_frame, text="API密码管理", command=self.manage_api_passwords)
+        # 抓取参数（最短通话时长/时间窗口）- 与管理员按钮一起，通过点击6次版权信息显示
+        self.grab_settings_button = ttk.Button(button_frame, text="抓取参数", command=self.edit_grab_settings)
         # 初始化时不显示
         # self.change_password_button.pack(side=tk.LEFT, padx=5)
         
@@ -1098,16 +1029,16 @@ class RollCallApp:
                 if is_packed:
                     # 按钮已显示，隐藏它们
                     self.change_password_button.pack_forget()
-                    self.api_password_button.pack_forget()
+                    self.grab_settings_button.pack_forget()
                 else:
                     # 按钮未显示，显示它们
                     self.change_password_button.pack(side=tk.LEFT, padx=5)
-                    self.api_password_button.pack(side=tk.LEFT, padx=5)
+                    self.grab_settings_button.pack(side=tk.LEFT, padx=5)
             except tk.TclError:
                 # 捕获TclError异常，表示按钮未被pack
                 # 按钮未显示，显示它们
                 self.change_password_button.pack(side=tk.LEFT, padx=5)
-                self.api_password_button.pack(side=tk.LEFT, padx=5)
+                self.grab_settings_button.pack(side=tk.LEFT, padx=5)
                 
             # 重置计数器
             self.copyright_click_count = 0
@@ -1147,6 +1078,9 @@ class RollCallApp:
         confirm_password_var = tk.StringVar()
         confirm_password_entry = ttk.Entry(input_frame, textvariable=confirm_password_var, show="*", width=20)
         confirm_password_entry.grid(row=2, column=1, padx=10, pady=15, sticky=tk.W)
+        
+        # 默认密码提示
+        ttk.Label(input_frame, text="默认密码为 BH2VLF电话 15641966099", font=("SimHei", 9), foreground="gray").grid(row=3, column=0, columnspan=2, padx=10, pady=(0, 5))
         
         # 处理密码修改
         def handle_change_password():
@@ -1249,7 +1183,7 @@ class RollCallApp:
                             
                             # 再次尝试更新
                             self.cursor.execute("UPDATE admin SET password_hash = ? WHERE id = ?", (new_password_hash, last_id))
-                except Exception as inner_e:
+                except Exception:
                     # 作为最后的后备方案，使用简单的插入方式
                     # 检查是否可以直接插入仅包含password_hash的记录
                     try:
@@ -1285,93 +1219,6 @@ class RollCallApp:
         cancel_button = ttk.Button(button_frame, text="取消", command=password_window.destroy)
         cancel_button.pack(side=tk.LEFT, padx=5, pady=5)
     
-    def manage_api_passwords(self):
-        """API密码管理界面"""
-        password_window = tk.Toplevel(self.root)
-        password_window.title("API密码管理")
-        password_window.geometry("500x400")
-        password_window.transient(self.root)
-        password_window.grab_set()
-        
-        # 创建主框架
-        main_frame = ttk.Frame(password_window, padding="20")
-        main_frame.pack(fill=tk.BOTH, expand=True)
-        
-        # 标题
-        title_label = ttk.Label(main_frame, text="API密码管理", font=("Arial", 14, "bold"))
-        title_label.pack(pady=(0, 20))
-        
-        # 管理员密码管理
-        admin_frame = ttk.LabelFrame(main_frame, text="管理员密码", padding="10")
-        admin_frame.pack(fill=tk.X, pady=(0, 10))
-        
-        ttk.Label(admin_frame, text="当前密码:").grid(row=0, column=0, sticky=tk.W, padx=(0, 10))
-        admin_current_var = tk.StringVar(value="admin123")
-        admin_current_entry = ttk.Entry(admin_frame, textvariable=admin_current_var, show="*", width=20)
-        admin_current_entry.grid(row=0, column=1, padx=(0, 10))
-        
-        ttk.Label(admin_frame, text="新密码:").grid(row=0, column=2, sticky=tk.W, padx=(0, 10))
-        admin_new_var = tk.StringVar()
-        admin_new_entry = ttk.Entry(admin_frame, textvariable=admin_new_var, show="*", width=20)
-        admin_new_entry.grid(row=0, column=3)
-        
-        def update_admin_password():
-            new_password = admin_new_var.get().strip()
-            if not new_password:
-                messagebox.showerror("错误", "请输入新密码")
-                return
-            
-            if self.update_api_password('admin', new_password):
-                messagebox.showinfo("成功", "管理员密码更新成功")
-                admin_new_var.set("")
-            else:
-                messagebox.showerror("错误", "管理员密码更新失败")
-        
-        ttk.Button(admin_frame, text="更新", command=update_admin_password).grid(row=0, column=4, padx=(10, 0))
-        
-        # 上传密码管理
-        upload_frame = ttk.LabelFrame(main_frame, text="上传密码", padding="10")
-        upload_frame.pack(fill=tk.X, pady=(0, 10))
-        
-        ttk.Label(upload_frame, text="当前密码:").grid(row=0, column=0, sticky=tk.W, padx=(0, 10))
-        upload_current_var = tk.StringVar(value="upload123")
-        upload_current_entry = ttk.Entry(upload_frame, textvariable=upload_current_var, show="*", width=20)
-        upload_current_entry.grid(row=0, column=1, padx=(0, 10))
-        
-        ttk.Label(upload_frame, text="新密码:").grid(row=0, column=2, sticky=tk.W, padx=(0, 10))
-        upload_new_var = tk.StringVar()
-        upload_new_entry = ttk.Entry(upload_frame, textvariable=upload_new_var, show="*", width=20)
-        upload_new_entry.grid(row=0, column=3)
-        
-        def update_upload_password():
-            new_password = upload_new_var.get().strip()
-            if not new_password:
-                messagebox.showerror("错误", "请输入新密码")
-                return
-            
-            if self.update_api_password('upload', new_password):
-                messagebox.showinfo("成功", "上传密码更新成功")
-                upload_new_var.set("")
-            else:
-                messagebox.showerror("错误", "上传密码更新失败")
-        
-        ttk.Button(upload_frame, text="更新", command=update_upload_password).grid(row=0, column=4, padx=(10, 0))
-        
-        # 说明文本
-        info_text = """
-密码说明：
-• 管理员密码：用于设备管理、版本管理等管理功能
-• 上传密码：用于数据库上传、文件上传等功能
-• 密码将使用SHA256加密存储在数据库中
-• 修改密码后需要重启服务器才能生效
-        """
-        info_label = ttk.Label(main_frame, text=info_text, justify=tk.LEFT)
-        info_label.pack(pady=(20, 0))
-        
-        # 关闭按钮
-        close_button = ttk.Button(main_frame, text="关闭", command=password_window.destroy)
-        close_button.pack(pady=(20, 0))
-        
     def create_digital_network_frame(self):
         """创建抓取盒子功能区域"""
         # 创建数字台网框架
@@ -1386,29 +1233,30 @@ class RollCallApp:
         # 创建pi-star测试工具实例 - 初始化为None，稍后在连接测试时创建
         self.pistar_tester = None
         
-        # 初始化备选框列表
-        self.alternative_entries = []
-        
         # 创建输入框架
         input_frame = ttk.Frame(self.digital_network_frame)
         input_frame.pack(fill=tk.X, pady=5)
         
         # 移除自适应列宽配置，使用固定宽度布局
         
-        # 添加5个水平排列的空白备选框和盒子地址输入放在同一行
+        # 添加5个水平排列的空白备选框
+        self.alternative_entries = []
+        # 将备选框移到盒子地址前面
         ttk.Label(input_frame, text="备选框:").grid(row=0, column=0, sticky=tk.W, pady=2, padx=3)
         for i in range(5):
             entry = ttk.Entry(input_frame, width=10)
-            entry.grid(row=0, column=i+1, padx=(0, 5), pady=2, sticky=tk.W)
+            entry.grid(row=0, column=i+1, padx=(0, 0), pady=2, sticky=tk.W)
             # 添加点击事件绑定，点击备选框时将呼号填充到主呼号输入框
             entry.bind('<Button-1>', lambda event, idx=i: self.on_alternative_entry_click(idx))
             self.alternative_entries.append(entry)
         
-        # IP地址/主机名输入
-        ttk.Label(input_frame, text="盒子地址:").grid(row=0, column=6, padx=(10, 3), pady=2, sticky=tk.W)
-        self.pistar_host_var = tk.StringVar(value="192.168.119.40")
-        self.pistar_host_entry = ttk.Entry(input_frame, textvariable=self.pistar_host_var, width=15)
-        self.pistar_host_entry.grid(row=0, column=7, padx=3, pady=2, sticky=tk.W)
+        # IP地址/主机名输入（默认显示上次成功连接的盒子地址）
+        ttk.Label(input_frame, text="盒子地址:").grid(row=0, column=7, padx=3, pady=2, sticky=tk.W)
+        self.pistar_host_var = tk.StringVar(value=self._load_last_box_host())
+        self.pistar_host_entry = ttk.Entry(input_frame, textvariable=self.pistar_host_var, width=20)
+        self.pistar_host_entry.grid(row=0, column=8, padx=3, pady=2, sticky=tk.W)
+        # 双击地址框直接用浏览器打开盒子网页
+        self.pistar_host_entry.bind('<Double-Button-1>', self._pistar_open_box_web)
         
         # 创建用户名和密码的高级选项框架（默认隐藏）
         self.advanced_options_frame = ttk.Frame(input_frame)
@@ -1431,20 +1279,29 @@ class RollCallApp:
         
         # 用于显示高级选项的按钮
         self.show_advanced_button = ttk.Button(input_frame, text="显示高级选项", command=self.toggle_advanced_options)
-        self.show_advanced_button.grid(row=0, column=8, padx=3, pady=2, sticky=tk.W)
+        self.show_advanced_button.grid(row=0, column=9, padx=3, pady=2, sticky=tk.W)
+        # 默认隐藏高级选项按钮
+        self.show_advanced_button.grid_remove()
         
-        # 连接/断开按钮（根据连接状态自动切换）
-        self.connection_button = ttk.Button(input_frame, text="连接", command=self.pistar_toggle_connection)
-        self.connection_button.grid(row=0, column=9, padx=3, pady=2, sticky=tk.W)
+        # 在输入框架中添加所有按钮，使其与主机地址在同一行显示
+        # “搜索”与“连接”分开：可手填地址直接连接，也可先搜索出地址再连接
+        self.box_action_frame = ttk.Frame(input_frame)
+        self.box_action_frame.grid(row=0, column=10, padx=3, pady=2, sticky=tk.W)
+        self.pistar_search_button = ttk.Button(
+            self.box_action_frame, text="搜索", width=6, command=self._pistar_search_box)
+        self.pistar_search_button.pack(side=tk.LEFT)
+        self.connection_button = ttk.Button(
+            self.box_action_frame, text="连接", width=6, command=self.pistar_toggle_connection)
+        self.connection_button.pack(side=tk.LEFT, padx=(4, 0))
 
         # 时隙选择单选框
         self.timeslot_var = tk.IntVar(value=1)  # 默认选择时隙1
-        ttk.Radiobutton(input_frame, text="时隙1", variable=self.timeslot_var, value=1).grid(row=0, column=10, padx=(3, 0), pady=1, sticky=tk.W)
-        ttk.Radiobutton(input_frame, text="时隙2", variable=self.timeslot_var, value=2).grid(row=0, column=10, padx=(60, 3), pady=1, sticky=tk.W)
+        ttk.Radiobutton(input_frame, text="时隙1", variable=self.timeslot_var, value=1).grid(row=0, column=11, padx=(3, 0), pady=1, sticky=tk.W)
+        ttk.Radiobutton(input_frame, text="时隙2", variable=self.timeslot_var, value=2).grid(row=0, column=11, padx=(60, 3), pady=1, sticky=tk.W)
 
         # 抓取呼号按钮
         self.pistar_test_button = ttk.Button(input_frame, text="抓取呼号", command=self.pistar_run_test, state='disabled')
-        self.pistar_test_button.grid(row=0, column=11, padx=3, pady=2, sticky=tk.W)
+        self.pistar_test_button.grid(row=0, column=12, padx=3, pady=2, sticky=tk.W)
         
         # 创建日志区域框架
         self.log_frame = ttk.LabelFrame(self.digital_network_frame, text="测试日志")
@@ -1512,61 +1369,319 @@ class RollCallApp:
         
     # 原始的pistar_connect_test方法已被重命名为_pistar_connect并集成到pistar_toggle_connection中
         
+    @staticmethod
+    def _load_last_box_host():
+        """从 app_config.ini 读取上次成功连接的盒子地址，无记录时返回空串"""
+        try:
+            config = configparser.ConfigParser()
+            config_file = "app_config.ini"
+            if os.path.exists(config_file):
+                config.read(config_file, encoding='utf-8')
+                if config.has_section("GrabBox") and config.has_option("GrabBox", "last_host"):
+                    return config.get("GrabBox", "last_host").strip()
+        except Exception:
+            pass
+        return ""
+
+    @staticmethod
+    def _save_last_box_host(host):
+        """把成功连接的盒子地址写入 app_config.ini，作为下次启动的默认值"""
+        try:
+            config = configparser.ConfigParser()
+            config_file = "app_config.ini"
+            if os.path.exists(config_file):
+                config.read(config_file, encoding='utf-8')
+            if not config.has_section("GrabBox"):
+                config.add_section("GrabBox")
+            config.set("GrabBox", "last_host", host)
+            with open(config_file, "w", encoding='utf-8') as f:
+                config.write(f)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _grab_config_path():
+        """抓取参数所在配置文件（exe/脚本同目录的 app_config.ini）"""
+        return os.path.join(APP_DIR, "app_config.ini")
+
+    def _load_grab_settings(self):
+        """读取 [GrabBox] 中的最短通话时长/最近通话窗口，无记录时用默认值 3 秒 / 3 分钟"""
+        try:
+            config = configparser.ConfigParser()
+            path = self._grab_config_path()
+            if os.path.exists(path):
+                config.read(path, encoding='utf-8')
+                if config.has_section("GrabBox"):
+                    self.grab_min_duration = max(0, config.getint("GrabBox", "min_duration", fallback=3))
+                    self.grab_window_minutes = max(1, config.getint("GrabBox", "window_minutes", fallback=3))
+        except Exception:
+            pass
+        self._apply_grab_settings()
+
+    def _apply_grab_settings(self):
+        """把最短通话时长写入抓取模块（模块级变量，解析记录时实时生效）"""
+        pi_star_http_test.MIN_CALL_DURATION = max(0, int(self.grab_min_duration))
+
+    def _save_grab_settings(self):
+        """把抓取参数写入 app_config.ini 的 [GrabBox] 段"""
+        try:
+            config = configparser.ConfigParser()
+            path = self._grab_config_path()
+            if os.path.exists(path):
+                config.read(path, encoding='utf-8')
+            if not config.has_section("GrabBox"):
+                config.add_section("GrabBox")
+            config.set("GrabBox", "min_duration", str(self.grab_min_duration))
+            config.set("GrabBox", "window_minutes", str(self.grab_window_minutes))
+            with open(path, "w", encoding='utf-8') as f:
+                config.write(f)
+        except Exception as e:
+            print(f"保存抓取参数失败: {e}")
+
+    def edit_grab_settings(self):
+        """主控修改抓取参数：最短通话时长（秒）与最近通话窗口（分钟），数字输入"""
+        import tkinter as tk
+        from tkinter import ttk, messagebox
+
+        win = tk.Toplevel(self.root)
+        win.title("抓取参数设置")
+        win.geometry("380x240")
+        win.transient(self.root)
+        win.grab_set()
+
+        frame = ttk.Frame(win, padding="20")
+        frame.pack(fill=tk.BOTH, expand=True)
+
+        ttk.Label(frame, text="最短通话时长（秒）:").grid(row=0, column=0, sticky=tk.W, pady=8)
+        min_duration_var = tk.StringVar(value=str(self.grab_min_duration))
+        ttk.Spinbox(frame, from_=0, to=60, textvariable=min_duration_var, width=10).grid(
+            row=0, column=1, sticky=tk.W, pady=8)
+
+        ttk.Label(frame, text="最近通话窗口（分钟）:").grid(row=1, column=0, sticky=tk.W, pady=8)
+        window_minutes_var = tk.StringVar(value=str(self.grab_window_minutes))
+        ttk.Spinbox(frame, from_=1, to=1440, textvariable=window_minutes_var, width=10).grid(
+            row=1, column=1, sticky=tk.W, pady=8)
+
+        ttk.Label(
+            frame,
+            text="说明：通话时长低于设定值的记录不抓取（正在通话的最新一条除外）；时间窗口决定哪些呼叫进入备选框。",
+            foreground="#666666", wraplength=330, justify=tk.LEFT
+        ).grid(row=2, column=0, columnspan=2, sticky=tk.W, pady=(8, 0))
+
+        def save():
+            try:
+                min_duration = int(min_duration_var.get().strip())
+                window_minutes = int(window_minutes_var.get().strip())
+            except ValueError:
+                messagebox.showerror("错误", "请输入整数", parent=win)
+                return
+            if min_duration < 0 or window_minutes < 1:
+                messagebox.showerror("错误", "最短通话时长需 ≥ 0 秒，时间窗口需 ≥ 1 分钟", parent=win)
+                return
+            self.grab_min_duration = min_duration
+            self.grab_window_minutes = window_minutes
+            self._apply_grab_settings()
+            self._save_grab_settings()
+            messagebox.showinfo(
+                "完成",
+                f"已保存：最短通话时长 {min_duration} 秒，最近通话窗口 {window_minutes} 分钟",
+                parent=win)
+            win.destroy()
+
+        ttk.Button(frame, text="保存", command=save).grid(row=3, column=0, pady=15, sticky=tk.W)
+        ttk.Button(frame, text="取消", command=win.destroy).grid(row=3, column=1, pady=15, sticky=tk.W)
+
     def _pistar_connect_result(self, success, error_message=None):
         """处理连接测试结果"""
         if success:
-            # 连接成功，现在尝试登录
-            def login_task():
-                try:
-                    if self.pistar_tester is not None:
-                        login_success = self.pistar_tester.login()
-                        if login_success:
-                            self.root.after(0, lambda: messagebox.showinfo("成功", "盒子连接并登录成功"))
-                            # 更新按钮状态
-                            self.root.after(0, lambda: self.connection_button.config(text="断开", state='normal'))
-                            self.root.after(0, lambda: self.pistar_test_button.config(state='normal'))
-                        else:
-                            self.root.after(0, lambda: messagebox.showerror("错误", "连接成功但登录失败"))
-                            self.root.after(0, lambda: self._handle_login_failure())
-                    else:
-                        self.root.after(0, lambda: self._pistar_connect_result(False, "测试器未初始化"))
-                except Exception as e:
-                    self.root.after(0, lambda: self._pistar_connect_result(False, str(e)))
-            
-            # 在新线程中执行登录
-            threading.Thread(target=login_task, daemon=True).start()
+            # 显示识别到的盒子系统类型
+            sys_type = getattr(self.pistar_tester, 'system_type', 'unknown') if self.pistar_tester else 'unknown'
+            sys_name = pi_star_http_test.SYSTEM_DISPLAY_NAMES.get(sys_type, sys_type)
+            messagebox.showinfo("成功", f"盒子连接测试成功\n系统类型: {sys_name}")
+            # 保存本次成功连接的盒子地址，作为下次启动的默认值
+            self._save_last_box_host(self.pistar_host_var.get().strip())
+            # 更新按钮状态（已连接时禁止再搜索）
+            self.connection_button.config(text="断开", state='normal')
+            self.pistar_search_button.config(state='disabled')
+            self.pistar_test_button.config(state='normal')
         else:
-            self._handle_connection_failure(error_message)
-    
-    def _handle_login_failure(self):
-        """处理登录失败"""
-        # 重置测试器
-        self.pistar_tester = None
-        # 重新启用连接按钮
-        self.connection_button.config(text="连接", state='normal')
-        self.pistar_test_button.config(state='disabled')
-        # 显示高级选项以便用户修改凭据
-        self.show_advanced_button.grid()
-        if self.advanced_options_frame.winfo_manager() != 'grid':
-            self.toggle_advanced_options()
-    
-    def _handle_connection_failure(self, error_message):
-        """处理连接失败"""
-        error_text = "盒子连接测试失败"
-        if error_message:
-            error_text += f": {error_message}"
-        messagebox.showerror("错误", error_text)
-        # 重置测试器
-        self.pistar_tester = None
-        # 重新启用连接按钮
-        self.connection_button.config(text="连接", state='normal')
-        self.pistar_test_button.config(state='disabled')
-        # 如果是认证相关错误，显示高级选项
-        if error_message and ("认证" in error_message or "登录" in error_message or "password" in error_message.lower() or "username" in error_message.lower()):
-            self.show_advanced_button.grid()
-            if self.advanced_options_frame.winfo_manager() != 'grid':
-                self.toggle_advanced_options()
+            error_text = "盒子连接测试失败"
+            if error_message:
+                error_text += f": {error_message}"
+            messagebox.showerror("错误", error_text)
+            # 重置测试器
+            self.pistar_tester = None
+            # 重新启用连接与搜索按钮
+            self.connection_button.config(text="连接", state='normal')
+            self.pistar_search_button.config(state='normal')
+            # 如果是验证错误，自动显示高级选项按钮和框架
+            if error_message and ("认证" in error_message or "登录" in error_message or "password" in error_message.lower() or "username" in error_message.lower()):
+                # 显示高级选项按钮
+                self.show_advanced_button.grid()
+                # 显示高级选项框架
+                if self.advanced_options_frame.winfo_manager() != 'grid':
+                    self.toggle_advanced_options()
         
+    def _pistar_open_box_web(self, event=None):
+        """双击地址框：用系统默认浏览器打开盒子网页"""
+        host = self.pistar_host_var.get().strip()
+        if not host:
+            messagebox.showinfo("提示", "地址为空，请先输入盒子 IP 或主机名")
+            return "break"
+        url = host if host.lower().startswith(("http://", "https://")) else "http://" + host
+        try:
+            webbrowser.open(url)
+            self.pistar_log_message(f"已在浏览器打开: {url}")
+        except Exception as exc:
+            messagebox.showerror("错误", f"无法打开浏览器: {exc}")
+        return "break"
+
+    def _pistar_search_box(self):
+        """启动局域网盒子搜索（搜索出地址后由用户点“连接”）"""
+        if self.pistar_tester is not None:
+            messagebox.showinfo("提示", "请先断开当前连接再搜索")
+            return
+        self.pistar_search_button.config(text="搜索中...", state='disabled')
+        self.connection_button.config(state='disabled')
+        self.pistar_host_entry.config(state='disabled')
+        self.pistar_log_message("开始在局域网内搜索盒子...")
+
+        def search_task():
+            found_ip = self._do_lan_search()
+            self.root.after(0, lambda: self._pistar_search_result(found_ip))
+
+        threading.Thread(target=search_task, daemon=True).start()
+
+    @staticmethod
+    def _detect_local_ip():
+        """获取本机默认路由的局域网IP"""
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.connect(("8.8.8.8", 80))
+            return sock.getsockname()[0]
+        except OSError:
+            return "127.0.0.1"
+        finally:
+            sock.close()
+
+    @staticmethod
+    def _local_subnets():
+        """枚举本机所有可用网卡的 /24 网段前缀（排除回环和 169.254 自动地址）"""
+        ips = set()
+        try:
+            for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+                ips.add(info[4][0])
+        except OSError:
+            pass
+        default_ip = RollCallApp._detect_local_ip()
+        if not default_ip.startswith("127."):
+            ips.add(default_ip)
+        prefixes = set()
+        for ip in ips:
+            if ip.startswith(("127.", "169.254.")):
+                continue
+            prefixes.add(ip.rsplit(".", 1)[0] + ".")
+        return prefixes
+
+    @staticmethod
+    def _is_port_open(ip, port=80, timeout=0.6):
+        """快速判断端口是否开放（比直接发 HTTP 请求快得多）"""
+        try:
+            with socket.create_connection((ip, port), timeout=timeout):
+                return True
+        except OSError:
+            return False
+
+    def _pistar_probe_host(self, ip):
+        """探测指定IP是否为 Pi-Star / WPSD / J-Star 盒子；是则返回系统类型，否则返回 None"""
+        try:
+            # 连接1.5秒快速排除无设备地址；读取放宽到6秒（盒子负载高时页面生成可能超过4秒）
+            resp = requests.get(f"http://{ip}", timeout=(1.5, 6), allow_redirects=True)
+            # WWW-Authenticate（401 认证域）和页面内容都参与识别，兼容 J-Star 等改版固件
+            sample = (resp.headers.get("WWW-Authenticate", "") + " " + resp.text[:4096]).lower()
+            for token in ("pi-star", "pistar", "wpsd", "j-star", "jstar", "bi7jta"):
+                if token in sample:
+                    detected = pi_star_http_test.PiStarHttpTester.detect_system_type(sample)
+                    return detected or pi_star_http_test.SYSTEM_UNKNOWN
+        except Exception:
+            pass
+        return None
+
+    def _do_lan_search(self):
+        """执行局域网搜索：先试常见主机名，再并发扫描本机所有 /24 网段"""
+        # 1. 先试 Pi-Star/WPSD 常见主机名
+        for name in ("pi-star", "pi-star.local", "wpsd", "wpsd.local"):
+            try:
+                ip = socket.gethostbyname(name)
+                if ip and not ip.startswith("127.") and self._pistar_probe_host(ip):
+                    self.pistar_log_message(f"通过主机名 {name} 发现盒子: {ip}")
+                    return ip
+            except OSError:
+                continue
+
+        # 2. 扫描本机所有可用网段（兼容多网卡/无外网的情况）
+        prefixes = self._local_subnets()
+        if prefixes:
+            found = self._scan_networks(prefixes)
+            if found:
+                return found
+        else:
+            self.pistar_log_message("未检测到常规局域网网段，请检查网线/WiFi 连接")
+        # 3. 兜底：直连盒子时常用的默认网段（Pi-Star/WPSD 出厂默认 192.168.50.1）
+        if "192.168.50." not in prefixes:
+            self.pistar_log_message("继续尝试盒子默认网段 192.168.50.0/24 ...")
+            return self._scan_networks({"192.168.50."})
+        return None
+
+    def _scan_networks(self, prefixes):
+        """扫描给定 /24 网段前缀列表，返回第一个识别到的盒子 IP"""
+        local_ips = {self._detect_local_ip()}
+        candidates = []
+        for prefix in sorted(prefixes):
+            candidates += [prefix + str(i) for i in range(1, 255) if prefix + str(i) not in local_ips]
+        self.pistar_log_message(f"开始扫描网段: {', '.join(sorted(prefixes))}0/24（共 {len(candidates)} 个地址）")
+
+        # 2.1 先快速探测 80 端口，只对开放的主机发 HTTP 请求
+        open_hosts = []
+        with ThreadPoolExecutor(max_workers=128) as pool:
+            futures = {pool.submit(self._is_port_open, ip): ip for ip in candidates}
+            for fut in as_completed(futures):
+                try:
+                    if fut.result():
+                        open_hosts.append(futures[fut])
+                except Exception:
+                    pass
+        if not open_hosts:
+            self.pistar_log_message("网段内没有开放 80 端口的主机")
+            return None
+        self.pistar_log_message(f"发现 {len(open_hosts)} 个开放 80 端口的主机，正在识别盒子类型...")
+
+        # 2.2 对开放主机做 HTTP 识别
+        with ThreadPoolExecutor(max_workers=16) as pool:
+            futures = {pool.submit(self._pistar_probe_host, ip): ip for ip in open_hosts}
+            for fut in as_completed(futures):
+                try:
+                    if fut.result():
+                        for f in futures:
+                            f.cancel()
+                        return futures[fut]
+                except Exception:
+                    pass
+        return None
+
+    def _pistar_search_result(self, found_ip):
+        """处理搜索结果"""
+        self.pistar_search_button.config(text="搜索", state='normal')
+        self.pistar_host_entry.config(state='normal')
+        if found_ip:
+            self.pistar_host_var.set(found_ip)
+            self.connection_button.config(text="连接", state='normal')
+            self.pistar_log_message(f"发现盒子: {found_ip}，请点击“连接”")
+        else:
+            self.connection_button.config(text="连接", state='normal')
+            self.pistar_log_message("未在局域网内发现盒子")
+            messagebox.showinfo("搜索结果", "未在局域网内发现盒子，请确认盒子已开机并接入同一网络，或手动输入盒子地址")
+
     def pistar_toggle_connection(self):
         """切换连接状态 - 连接或断开连接"""
         # 判断当前连接状态
@@ -1592,8 +1707,9 @@ class RollCallApp:
         self.pistar_tester.set_log_callback(self.pistar_log_message)
         # 设置时隙选择（timeslot_var 是GUI类的属性，不需要赋值给测试器）
         
-        # 更新按钮文本
+        # 更新按钮文本（连接过程中禁用搜索）
         self.connection_button.config(text="连接中...", state='disabled')
+        self.pistar_search_button.config(state='disabled')
         
         # 在新线程中执行连接测试
         def connect_task():
@@ -1604,7 +1720,7 @@ class RollCallApp:
                 else:
                     self.root.after(0, lambda: self._pistar_connect_result(False, "测试器未初始化"))
             except Exception as e:
-                self.root.after(0, lambda: self._pistar_connect_result(False, str(e)))
+                self.root.after(0, lambda e=e: self._pistar_connect_result(False, str(e)))
         
         # 启动连接线程
         threading.Thread(target=connect_task, daemon=True).start()
@@ -1616,6 +1732,7 @@ class RollCallApp:
         
         # 更新UI状态
         self.connection_button.config(text="连接", state='normal')
+        self.pistar_search_button.config(text="搜索", state='normal')
         self.pistar_test_button.config(state='disabled')
         
         # 清空通话记录
@@ -1649,8 +1766,7 @@ class RollCallApp:
                     # 更新通话记录
                     self.root.after(0, lambda: self._update_call_records(status_info))
             except Exception as e:
-                error_msg = str(e)
-                self.root.after(0, lambda: messagebox.showerror("错误", f"测试失败: {error_msg}"))
+                self.root.after(0, lambda e=e: messagebox.showerror("错误", f"测试失败: {str(e)}"))
             finally:
                 # 重新启用按钮
                 self.root.after(0, lambda: self.pistar_test_button.config(state='normal'))
@@ -1682,39 +1798,17 @@ class RollCallApp:
             if 'call_records' in status_info and status_info['call_records']:
                 print(f"通话记录数量: {len(status_info['call_records'])} ")
                 
-                # 获取当前时间和一分钟前的时间
+                # 获取当前时间和时间窗口起点（窗口时长可由主控在“抓取参数”中修改）
                 current_time = datetime.now()
-                thirty_seconds_ago = current_time - timedelta(seconds=60)
-                print(f"当前时间: {current_time}, 一分钟前时间: {thirty_seconds_ago}")
+                window_start = current_time - timedelta(minutes=self.grab_window_minutes)
+                print(f"当前时间: {current_time}, 时间窗口起点: {window_start}（{self.grab_window_minutes} 分钟）")
                 
                 # 解析时间字符串的函数
                 def parse_time_str(time_str):
                     try:
-                        # 处理WPSD格式："03:20:36 PM Nov 16"
-                        if 'pm' in time_str.lower() or 'am' in time_str.lower():
-                            # WPSD格式："03:20:36 PM Nov 16"
-                            time_match = re.search(r'(\d{1,2}:\d{2}:\d{2})\s*(am|pm)\s*(\w+\s+\d+)', time_str.lower())
-                            if time_match:
-                                time_part, period, date_part = time_match.groups()
-                                
-                                # 解析时间部分
-                                hour, minute, second = map(int, time_part.split(':'))
-                                
-                                # 转换为24小时制
-                                if period == 'pm' and hour < 12:
-                                    hour += 12
-                                elif period == 'am' and hour == 12:
-                                    hour = 0
-                                
-                                # 解析日期部分
-                                month_map = {'jan': 1, 'feb': 2, 'mar': 3, 'apr': 4, 'may': 5, 'jun': 6,
-                                             'jul': 7, 'aug': 8, 'sep': 9, 'oct': 10, 'nov': 11, 'dec': 12}
-                                month_str, day_str = date_part.split()
-                                month = month_map.get(month_str.lower()[:3], current_time.month)
-                                day = int(day_str)
-                                
-                                return datetime(current_time.year, month, day, hour, minute, second)
-                        
+                        # 12小时制（如 "09:43:39 PM Nov 9"）统一交给抓取模块解析
+                        if re.search(r'\d{1,2}:\d{2}(?::\d{2})?\s*(AM|PM)', time_str or '', re.IGNORECASE):
+                            return pi_star_http_test.PiStarHttpTester.parse_time_text(time_str, current_time)
                         # 处理格式如 "HH:MM:SS Oct 2nd" 的时间
                         if ' ' in time_str and any(month in time_str for month in ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']):
                             parts = time_str.split()
@@ -1722,28 +1816,31 @@ class RollCallApp:
                             month_part = parts[1]  # Oct
                             day_part = parts[2]    # 2nd, 3rd, etc.
                             
-                            # 解析时间部分
-                            hour, minute, second = map(int, time_part.split(':'))
-                            
                             # 解析日（去掉序数词后缀）
                             day = int(re.search(r'\d+', day_part).group())
                             
-                            # 月份映射
-                            month_map = {'jan': 1, 'feb': 2, 'mar': 3, 'apr': 4, 'may': 5, 'jun': 6,
-                                         'jul': 7, 'aug': 8, 'sep': 9, 'oct': 10, 'nov': 11, 'dec': 12}
-                            month = month_map.get(month_part.lower()[:3], current_time.month)
+                            # 解析月
+                            month_map = {'Jan': 1, 'Feb': 2, 'Mar': 3, 'Apr': 4, 'May': 5, 'Jun': 6,
+                                         'Jul': 7, 'Aug': 8, 'Sep': 9, 'Oct': 10, 'Nov': 11, 'Dec': 12}
+                            month = month_map[month_part]
                             
-                            # 使用当前年份
-                            return datetime(current_time.year, month, day, hour, minute, second)
+                            # 解析时间
+                            hour, minute, second = map(int, time_part.split(':'))
+                            
+                            # 使用当前年份（页面时间可能是UTC，按启发式修正为本地时间）
+                            return pi_star_http_test.PiStarHttpTester.fix_tz_offset(
+                                datetime(current_time.year, month, day, hour, minute, second), current_time)
                         # 处理其他可能的格式
                         elif ':' in time_str:
                             time_parts = time_str.split(':')
                             if len(time_parts) == 3:
                                 hour, minute, second = map(int, time_parts)
-                                return datetime(current_time.year, current_time.month, current_time.day, hour, minute, second)
+                                return pi_star_http_test.PiStarHttpTester.fix_tz_offset(
+                                    datetime(current_time.year, current_time.month, current_time.day, hour, minute, second), current_time)
                             elif len(time_parts) == 2:
                                 hour, minute = map(int, time_parts)
-                                return datetime(current_time.year, current_time.month, current_time.day, hour, minute, 0)
+                                return pi_star_http_test.PiStarHttpTester.fix_tz_offset(
+                                    datetime(current_time.year, current_time.month, current_time.day, hour, minute, 0), current_time)
                     except Exception as e:
                         print(f"解析时间字符串 '{time_str}' 出错: {str(e)}")
                     return None
@@ -1777,66 +1874,45 @@ class RollCallApp:
                         rf_records.append((time_str, call_sign))
                         print(f"找到RF来源记录: {call_sign} (时间: {time_str})")
                     
-                    # 收集符合条件的呼叫
-                    if call_sign:
-                        # 标准PI-STAR系统：保持原有条件（一分钟内的net呼叫）
-                        if source == 'net':
-                            # 检查时间是否在一分钟内
-                            if record_time and record_time >= thirty_seconds_ago:
-                                recent_net_records.append((record_time, call_sign))
-                                print(f"收集到近期NET呼叫: {call_sign} (时间: {time_str}, 解析后时间: {record_time})")
+                    # 收集时间窗口内的net呼叫
+                    if source == 'net' and call_sign and record_time and record_time >= window_start:
+                        print(f"收集窗口内的net呼叫: {call_sign} (时间: {time_str}, 解析后时间: {record_time})")
+                        recent_net_records.append((record_time, call_sign))
                 
-                # 收集所有RF来源的记录
-                if source == 'rf' and call_sign:
-                    rf_records.append((time_str, call_sign))
-                    print(f"找到RF来源记录: {call_sign} (时间: {time_str})")
-                    
-                # 收集符合条件的呼叫
-                # 放宽条件：如果是WPSD系统，放宽时间限制和来源限制
-                is_wpsd_system = hasattr(self.pistar_tester, 'is_wpsd') and self.pistar_tester.is_wpsd
-                
-                # 收集符合条件的呼叫
-                if call_sign:
-                    # 标准PI-STAR系统：保持原有条件（一分钟内的net呼叫）
-                    if source == 'net':
-                        # 检查时间是否在一分钟内
-                        if record_time and record_time >= thirty_seconds_ago:
-                            recent_net_records.append((record_time, call_sign))
-                            print(f"收集到近期NET呼叫: {call_sign} (时间: {time_str}, 解析后时间: {record_time})")
-                    
-                    # 收集所有RF来源的记录
-                    if source == 'rf' and call_sign:
-                        rf_records.append((time_str, call_sign))
-                        print(f"找到RF来源记录: {call_sign} (时间: {time_str})")
-                    
-                    # 收集符合条件的呼叫
-                    if call_sign:
-                        # 标准PI-STAR系统：保持原有条件（一分钟内的net呼叫）
-                        if source == 'net':
-                            # 检查时间是否在一分钟内
-                            if record_time and record_time >= thirty_seconds_ago:
-                                recent_net_records.append((record_time, call_sign))
-                                print(f"收集到近期NET呼叫: {call_sign} (时间: {time_str}, 解析后时间: {record_time})")
-
-                
+                # 如果有时间窗口内的net呼叫
+                if recent_net_records:
                     # 按时间倒序排序（最新的在前）
                     recent_net_records.sort(reverse=True, key=lambda x: x[0])
                     
                     # 提取呼号
                     call_signs_with_time = [(str(record_time), call_sign) for record_time, call_sign in recent_net_records]
-                    print(f"半分钟内net呼叫数量: {len(call_signs_with_time)}")
-                else:
-                    print("没有找到半分钟内的net呼叫")
+                    print(f"{self.grab_window_minutes}分钟内net呼叫数量: {len(call_signs_with_time)}")
+                
+                # 时间窗口内不足5条（含为空）时：用最近的net记录补足到5条，完全去重呼号（不限时间）
+                if len(call_signs_with_time) < 5:
+                    print(f"{self.grab_window_minutes}分钟内net呼叫不足5条，用最近记录补足")
+                    seen_call_signs = {cs for _, cs in call_signs_with_time}
+                    for record in status_info['call_records']:
+                        cs = record.get('call_sign', '').strip()
+                        if record.get('source', '').lower() == 'net' and cs and cs not in seen_call_signs:
+                            seen_call_signs.add(cs)
+                            rt = parse_time_str(record.get('time', '')) or current_time
+                            call_signs_with_time.append((str(rt), cs))
+                        if len(call_signs_with_time) >= 5:
+                            break
+                    print(f"补足后呼号数量: {len(call_signs_with_time)}")
                     
                 print(f"匹配的呼号数量: {len(call_signs_with_time)}")
                 
                 # 按时间倒序排序（最新的在前）
                 call_signs_with_time.sort(reverse=True, key=lambda x: x[0])
                 
-                # 去除连续重复的呼号，只保留一个
+                # 完全去重呼号（保持最新优先顺序，同一呼号只保留最新一条）
+                seen_cs = set()
                 unique_call_signs = []
                 for _, call_sign in call_signs_with_time:
-                    if call_sign and (not unique_call_signs or call_sign != unique_call_signs[-1]):
+                    if call_sign and call_sign not in seen_cs:
+                        seen_cs.add(call_sign)
                         unique_call_signs.append(call_sign)
                 
                 print(f"去重后的呼号数量: {len(unique_call_signs)}")
@@ -1854,10 +1930,9 @@ class RollCallApp:
                         self.alternative_entries[i].delete(0, tk.END)
                         self.alternative_entries[i].insert(0, call_sign)
         except Exception as e:
-            error_msg = str(e)
-            print(f"更新通话记录和备选框时发生错误: {error_msg}")
+            print(f"更新通话记录和备选框时发生错误: {str(e)}")
             # 确保在主线程中显示错误消息
-            self.root.after(0, lambda: messagebox.showerror("更新错误", f"填充呼号到备选框时出错: {error_msg}"))
+            self.root.after(0, lambda e=e: messagebox.showerror("更新错误", f"填充呼号到备选框时出错: {str(e)}"))
     
     def select_walkie_talkie(self):
         """打开对讲机选择对话框，包含品牌型号和最近使用两个标签页"""
@@ -2417,7 +2492,7 @@ class RollCallApp:
                         print(f"Debug: 成功加载{len(districts)}个区县数据")
                     else:
                         # 如果没有区县数据，添加提示信息
-                        print(f"Debug: 未找到区县数据，显示'暂无区县数据'")
+                        print("Debug: 未找到区县数据，显示'暂无区县数据'")
                         district_listbox.insert(tk.END, "暂无区县数据")
             else:
                 # 如果district_map不存在或不是字典，创建它
@@ -2482,7 +2557,7 @@ class RollCallApp:
                 else:
                     print("Debug: 未选中区县")
                     # 如果没有选中区县，不自动选择，保持为空字符串
-                    print(f"Debug: 不自动选择区县，保持为空")
+                    print("Debug: 不自动选择区县，保持为空")
                 
                 # 对于直辖市等特殊情况，只显示城市名
                 special_cities = ['北京市', '上海市', '天津市', '重庆市']
@@ -2729,7 +2804,7 @@ class RollCallApp:
         print(f"DEBUG: 检查输入是否包含空格: '{qth_text}'")
         if ' ' in qth_text:
             print("=== 进入空格识别逻辑 ===")
-            print(f"DEBUG: 输入包含空格，开始处理空格识别")
+            print("DEBUG: 输入包含空格，开始处理空格识别")
             print(f"DEBUG: 当前省份: '{self.province_var.get().strip()}'")
             input_str = qth_text.lower()
             parts = input_str.split(' ', 1)
@@ -2741,7 +2816,7 @@ class RollCallApp:
             if city_part:
                 # 先匹配城市
                 try:
-                    conn = sqlite3.connect(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'call_sign_history.db'))
+                    conn = sqlite3.connect(os.path.join(APP_DIR, 'call_sign_history.db'))
                     cursor = conn.cursor()
                     
                     # 获取当前省份信息
@@ -2846,7 +2921,7 @@ class RollCallApp:
                 
                 # 在当前省份的所有城市中匹配区县
                 try:
-                    conn = sqlite3.connect(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'call_sign_history.db'))
+                    conn = sqlite3.connect(os.path.join(APP_DIR, 'call_sign_history.db'))
                     cursor = conn.cursor()
                     
                     # 查询当前省份下所有包含该区县拼音的城市
@@ -2948,7 +3023,7 @@ class RollCallApp:
                             
                             # 使用数据库查询来匹配城市简写
                             try:
-                                conn = sqlite3.connect(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'call_sign_history.db'))
+                                conn = sqlite3.connect(os.path.join(APP_DIR, 'call_sign_history.db'))
                                 cursor = conn.cursor()
                                 
                                 # 查询匹配城市简写的记录（只在当前省份内查询）
@@ -3026,7 +3101,7 @@ class RollCallApp:
                     if '-' not in city_name:
                         # 尝试从数据库中获取省份信息
                         try:
-                            conn = sqlite3.connect(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'call_sign_history.db'))
+                            conn = sqlite3.connect(os.path.join(APP_DIR, 'call_sign_history.db'))
                             cursor = conn.cursor()
                             cursor.execute('SELECT DISTINCT 省 FROM qth_data WHERE 市 = ? LIMIT 1', (city_name,))
                             result = cursor.fetchone()
@@ -3071,7 +3146,7 @@ class RollCallApp:
                 
                 try:
                     # 连接数据库
-                    conn = sqlite3.connect(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'call_sign_history.db'))
+                    conn = sqlite3.connect(os.path.join(APP_DIR, 'call_sign_history.db'))
                     cursor = conn.cursor()
                     
                     # 处理输入字符串，转换为适合SQL LIKE查询的模式
@@ -3469,7 +3544,7 @@ class RollCallApp:
         
         try:
             # 连接数据库
-            conn = sqlite3.connect(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'call_sign_history.db'))
+            conn = sqlite3.connect(os.path.join(APP_DIR, 'call_sign_history.db'))
             cursor = conn.cursor()
             
             # 查询指定省份下的城市，按拼音首字母匹配
@@ -3529,7 +3604,7 @@ class RollCallApp:
             if '-' not in matched_city:
                 # 尝试从数据库中获取省份信息
                 try:
-                    conn = sqlite3.connect(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'call_sign_history.db'))
+                    conn = sqlite3.connect(os.path.join(APP_DIR, 'call_sign_history.db'))
                     cursor = conn.cursor()
                     cursor.execute('SELECT DISTINCT 省 FROM qth_data WHERE 市 = ? LIMIT 1', (matched_city,))
                     result = cursor.fetchone()
@@ -3605,7 +3680,7 @@ class RollCallApp:
         
         try:
             # 连接数据库
-            conn = sqlite3.connect(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'call_sign_history.db'))
+            conn = sqlite3.connect(os.path.join(APP_DIR, 'call_sign_history.db'))
             cursor = conn.cursor()
             
             # 查询指定省份和城市下的区县，按拼音首字母匹配
@@ -3954,7 +4029,7 @@ class RollCallApp:
             operator_call_sign = self.operator_call_sign_var.get().strip()
             if operator_call_sign:
                 try:
-                    db_filename = f"{operator_call_sign}.db"
+                    db_filename = os.path.join(APP_DIR, f"{operator_call_sign}.db")
                     # 检查数据库文件是否存在
                     if os.path.exists(db_filename):
                         # 连接到主控呼号的数据库
@@ -4192,12 +4267,10 @@ class RollCallApp:
         
     def update_ranks(self):
         # 保存当前主控行的值
-        master_item = None
         master_values = None
         for child in self.tree.get_children():
             item = self.tree.item(child)
             if item['values'][0] == "主控":
-                master_item = child
                 master_values = item['values']
                 break
         
@@ -4462,7 +4535,7 @@ class RollCallApp:
                 master_time = datetime.now().strftime('%H:%M')
             
             # 调试信息：打印主控行数据
-            print(f"[调试] 主控行数据:")
+            print("[调试] 主控行数据:")
             print(f"  呼号: {master_call_sign}")
             print(f"  QTH: {master_qth}")
             print(f"  设备: {master_equip}")
@@ -4574,8 +4647,6 @@ class RollCallApp:
             master_row_cells[7].text = str(master_info[7] if len(master_info) > 7 and master_info[7] else datetime.now().strftime('%H:%M'))  # 时间
             
             # 设置主控行样式：加粗字体和天蓝色背景
-            from docx.shared import RGBColor
-            from docx.oxml.ns import qn
             for cell in master_row_cells:
                 # 设置背景色为天蓝色
                 cell._tc.get_or_add_tcPr().append(
@@ -4800,7 +4871,6 @@ class RollCallApp:
                 start_y = current_y + (30 - total_text_height) // 2
                 
                 for j, line in enumerate(lines):
-                    text_width = draw.textlength(line, font=font)
                     draw.text((current_x + 5, start_y + j * line_height), line, fill='black', font=font)
                 
                 current_x += col_widths[i]
@@ -5361,7 +5431,6 @@ class RollCallApp:
                 start_y = current_y + (30 - total_text_height) // 2
                 
                 for j, line in enumerate(lines):
-                    text_width = draw.textlength(line, font=font)
                     draw.text((current_x + 5, start_y + j * line_height), line, fill='black', font=font)
                 
                 current_x += col_widths[i]
@@ -5382,9 +5451,12 @@ class RollCallApp:
         
         # 创建设置菜单
         settings_menu = tk.Menu(menubar, tearoff=0)
-        settings_menu.add_command(label="快捷键设置", command=self.show_shortcut_settings)
-        settings_menu.add_separator()
-        settings_menu.add_command(label="数据同步配置", command=show_api_config_dialog)
+        
+        # P2P 同步子菜单
+        p2p_menu = tk.Menu(settings_menu, tearoff=0)
+        p2p_menu.add_command(label="P2P 同步设置", command=self.show_p2p_config_dialog)
+        p2p_menu.add_command(label="立即同步", command=self.p2p_sync_now)
+        settings_menu.add_cascade(label="P2P 同步", menu=p2p_menu)
         
         # 添加设置菜单到菜单栏
         menubar.add_cascade(label="设置", menu=settings_menu)
@@ -5396,6 +5468,449 @@ class RollCallApp:
         
         # 设置窗口的菜单栏
         self.root.config(menu=menubar)
+        
+    
+    # ========== P2P 同步 ==========
+    def get_p2p_config_path(self):
+        """P2P 配置文件路径（优先 exe 同目录，但必须包含 [P2P] 配置）"""
+        path = os.path.join(APP_DIR, "app_config.ini")
+        if os.path.exists(path):
+            cfg = configparser.ConfigParser()
+            try:
+                cfg.read(path, encoding="utf-8")
+            except Exception:
+                cfg = None
+            if cfg is not None and "P2P" in cfg:
+                return path
+        return os.path.join(os.path.dirname(os.path.abspath(__file__)), "app_config.ini")
+    
+    def init_p2p_sync(self):
+        """按 app_config.ini 的 [P2P] 配置启动同步引擎"""
+        if P2PSyncEngine is None:
+            print("P2P 同步模块不可用，已跳过")
+            return
+        try:
+            config = configparser.ConfigParser()
+            config_path = self.get_p2p_config_path()
+            if os.path.exists(config_path):
+                config.read(config_path, encoding="utf-8")
+            if "P2P" not in config or not config["P2P"].getboolean("enabled", fallback=False):
+                return
+            db_path = os.path.join(APP_DIR, "call_sign_history.db")
+            self.p2p_engine = P2PSyncEngine(db_path, config_path, logger=print,
+                                            on_status=self.on_p2p_status)
+            self.p2p_engine.start()
+        except Exception as exc:
+            self.p2p_engine = None
+            print(f"P2P 同步引擎启动失败: {exc}")
+    
+    def stop_p2p_sync(self):
+        """停止 P2P 同步引擎"""
+        if getattr(self, "p2p_engine", None):
+            try:
+                self.p2p_engine.stop()
+            except Exception as exc:
+                print(f"P2P 同步引擎停止失败: {exc}")
+            self.p2p_engine = None
+        self.stop_library_sync()
+        self.p2p_status = {}
+        self._update_p2p_status_light()
+    
+    def start_library_sync(self, operator_call_sign):
+        """把主控呼号库（<主控呼号>.db）接入中继汇聚同步；换主控呼号时自动切换"""
+        call_sign = (operator_call_sign or "").strip()
+        if not call_sign:
+            return
+        if self.master_lib_sync and self.master_lib_sync_target == call_sign:
+            return
+        self.stop_library_sync()
+        try:
+            from master_library_sync import MasterLibrarySync
+        except ImportError:
+            print("呼号库汇聚模块不可用，已跳过")
+            return
+        try:
+            db_path = os.path.join(APP_DIR, "%s.db" % call_sign)
+            self.master_lib_sync = MasterLibrarySync(
+                db_path, self.get_p2p_config_path(), logger=print, interval=300,
+                mirror_db=getattr(self, "history_db_path", ""), callsign=call_sign)
+            self.master_lib_sync.start()
+            self.master_lib_sync_target = call_sign
+        except Exception as exc:
+            self.master_lib_sync = None
+            self.master_lib_sync_target = ""
+            print(f"呼号库汇聚同步启动失败: {exc}")
+    
+    def stop_library_sync(self):
+        """停止呼号库汇聚同步"""
+        if getattr(self, "master_lib_sync", None):
+            try:
+                self.master_lib_sync.stop()
+            except Exception as exc:
+                print(f"呼号库汇聚同步停止失败: {exc}")
+            self.master_lib_sync = None
+        self.master_lib_sync_target = ""
+
+    # ---------- 手机点名（中继） ----------
+    def _mobile_p2p_settings(self):
+        """读取中继地址与可选访问令牌"""
+        cfg = configparser.ConfigParser()
+        try:
+            cfg.read(self.get_p2p_config_path(), encoding="utf-8")
+        except Exception:
+            return "", ""
+        if not cfg.has_section("P2P") or not cfg.getboolean("P2P", "enabled", fallback=False):
+            return "", ""
+        return (cfg.get("P2P", "relay_url", fallback="").strip(),
+                cfg.get("P2P", "relay_token", fallback="").strip())
+
+    def _mobile_api(self, method, path, params=None, payload=None, timeout=5):
+        relay_url, token = self._mobile_p2p_settings()
+        if not relay_url:
+            raise RuntimeError("P2P 未启用")
+        headers = {"X-Relay-Token": token} if token else {}
+        resp = requests.request(method, relay_url.rstrip("/") + path,
+                                params=params, json=payload, headers=headers,
+                                timeout=timeout)
+        resp.raise_for_status()
+        return resp.json()
+
+    def _mobile_session_conn(self, operator):
+        conn = sqlite3.connect(os.path.join(APP_DIR, "%s.db" % operator), timeout=10)
+        conn.execute("CREATE TABLE IF NOT EXISTS mobile_session ("
+                     "batch_id TEXT PRIMARY KEY, last_id INTEGER DEFAULT 0)")
+        return conn
+
+    def start_mobile_session(self, operator, station):
+        """登录确认后在中继开启手机点名批次，并轮询手机提交的记录"""
+        operator = (operator or "").strip()
+        if not operator:
+            return
+        try:
+            data = self._mobile_api("POST", "/api/mobile/batch",
+                                    payload={"operator": operator, "name": station})
+        except Exception as exc:
+            print(f"手机点名批次创建失败: {exc}")
+            return
+        batch_id = data.get("batch_id") or ""
+        if not batch_id:
+            return
+        if self.mobile_batch_id and self.mobile_batch_id != batch_id:
+            try:
+                self._mobile_api("POST", "/api/mobile/batch/close",
+                                 payload={"batch_id": self.mobile_batch_id})
+            except Exception:
+                pass
+        self.mobile_batch_id = batch_id
+        try:
+            conn = self._mobile_session_conn(operator)
+            row = conn.execute("SELECT last_id FROM mobile_session WHERE batch_id = ?",
+                               (batch_id,)).fetchone()
+            self.mobile_last_id = int(row[0]) if row else 0
+            conn.close()
+        except sqlite3.Error as exc:
+            print(f"读取手机点名游标失败: {exc}")
+            self.mobile_last_id = 0
+        if not self.mobile_polling:
+            self.mobile_polling = True
+            self.root.after(self.mobile_poll_interval, self._poll_mobile_records)
+        print(f"手机点名已开启: 批次 {batch_id}")
+
+    def _poll_mobile_records(self):
+        """定时从中继拉取手机提交的点名记录"""
+        if not self.mobile_polling:
+            return
+        if self.mobile_batch_id:
+            try:
+                data = self._mobile_api("GET", "/api/mobile/records",
+                                        params={"batch_id": self.mobile_batch_id,
+                                                "since": self.mobile_last_id})
+                rows = data.get("records") or []
+                if rows:
+                    self._apply_mobile_records(rows)
+            except Exception as exc:
+                print(f"手机点名拉取失败: {exc}")
+        if self.mobile_polling:
+            self.root.after(self.mobile_poll_interval, self._poll_mobile_records)
+
+    def _apply_mobile_records(self, rows):
+        """把手机记录并入当前点名表（界面、内存列表、数据库）"""
+        operator = self.operator_call_sign_var.get().strip()
+        station = self.station_name_var.get().strip()
+        last_id = self.mobile_last_id
+        applied = 0
+        for r in rows:
+            last_id = max(last_id, int(r.get("id") or 0))
+            call_sign = (r.get("call_sign") or "").strip()
+            if not call_sign or (operator and call_sign == operator):
+                continue
+            created = int(r.get("created_at") or time.time())
+            full_time = datetime.fromtimestamp(created).strftime("%Y-%m-%d %H:%M:%S")
+            display_time = datetime.fromtimestamp(created).strftime("%H:%M")
+            rank = self.current_rank
+            qth = r.get("qth") or ""
+            equipment = r.get("equipment") or ""
+            power = r.get("power") or ""
+            antenna = r.get("antenna") or ""
+            access_method = r.get("access_method") or ""
+            self.records.append((rank, call_sign, qth, equipment, power, access_method,
+                                 antenna, display_time, full_time, operator, station))
+            self.tree.insert("", "end", values=(rank, call_sign, qth, equipment,
+                                               power, antenna, access_method,
+                                               display_time), tags=('time_tag',))
+            self.cursor.execute('''
+                INSERT INTO roll_call_records
+                (rank, call_sign, qth, equipment, power, antenna, access_method, confirm_time)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ''', (rank, call_sign, qth, equipment, power, antenna, access_method, full_time))
+            self.current_rank += 1
+            applied += 1
+        self.conn.commit()
+        if last_id != self.mobile_last_id:
+            self.mobile_last_id = last_id
+            self._save_mobile_cursor()
+        if applied:
+            print(f"已合并 {applied} 条手机点名记录")
+            self.root.update_idletasks()
+
+    def _save_mobile_cursor(self):
+        operator = self.operator_call_sign_var.get().strip()
+        if not operator or not self.mobile_batch_id:
+            return
+        try:
+            conn = self._mobile_session_conn(operator)
+            conn.execute("INSERT OR REPLACE INTO mobile_session(batch_id, last_id) VALUES (?, ?)",
+                         (self.mobile_batch_id, self.mobile_last_id))
+            conn.commit()
+            conn.close()
+        except sqlite3.Error as exc:
+            print(f"保存手机点名游标失败: {exc}")
+
+    def close_mobile_session(self):
+        """结束点名时关闭中继批次，停止轮询"""
+        self.mobile_polling = False
+        batch_id = self.mobile_batch_id
+        if not batch_id:
+            return
+        try:
+            self._mobile_api("POST", "/api/mobile/batch/close",
+                             payload={"batch_id": batch_id})
+        except Exception as exc:
+            print(f"关闭手机点名批次失败: {exc}")
+        self.mobile_batch_id = ""
+    
+    def flush_library_sync(self, timeout=3):
+        """退出前补传一次呼号库，避免最后几分钟的修改留到下次启动"""
+        if not getattr(self, "master_lib_sync", None):
+            return
+        try:
+            self.master_lib_sync.sync_now(timeout=timeout)
+        except Exception as exc:
+            print(f"退出前呼号库同步失败: {exc}")
+    
+    def on_p2p_status(self, status):
+        """P2P 状态回调（后台线程），转回主线程保存并刷新指示灯"""
+        try:
+            self.root.after(0, lambda s=status: self._apply_p2p_status(s))
+        except Exception:
+            pass
+    
+    def _apply_p2p_status(self, status):
+        """主线程中保存状态并刷新指示灯"""
+        self.p2p_status = status
+        self._update_p2p_status_light()
+    
+    def _update_p2p_status_light(self):
+        """根据当前 P2P 状态更新指示灯颜色与文字"""
+        canvas = getattr(self, "p2p_status_canvas", None)
+        label = getattr(self, "p2p_status_label", None)
+        if canvas is None or label is None:
+            return
+        status = getattr(self, "p2p_status", {}) or {}
+        engine = getattr(self, "p2p_engine", None)
+        running = bool(status.get("running"))
+        peers = status.get("peers") or {}
+        last_msg = status.get("last_message") or ""
+
+        if engine is None or not status:
+            color = "#888888"      # 灰：未启用
+            text = "P2P: 未启用"
+        elif not running:
+            color = "#cc3333"      # 红：已停止
+            text = "P2P: 已停止"
+        elif peers:
+            color = "#33aa33"      # 绿：已连接设备（最近同步过的对端）
+            text = "P2P: 已连接 %d 台设备" % len(peers)
+        elif status.get("relay_online"):
+            color = "#2aa198"      # 青：中继已连通，但暂无其他设备
+            text = "P2P: 中继已连接（未发现设备）"
+        elif "异常" in last_msg or "失败" in last_msg or "错误" in last_msg:
+            color = "#2b78d4"      # 蓝：未连接且最近一次同步出错
+            text = "P2P: 运行中（最近一次出错）"
+        else:
+            color = "#e0a020"      # 黄：运行中但未发现设备
+            text = "P2P: 运行中（未发现设备）"
+
+        try:
+            canvas.itemconfig("dot", fill=color)
+            label.config(text=text, foreground=color)
+        except Exception:
+            pass
+    
+    def p2p_sync_now(self):
+        """立即执行一次 P2P 同步"""
+        if not getattr(self, "p2p_engine", None):
+            self.init_p2p_sync()
+        if not getattr(self, "p2p_engine", None):
+            messagebox.showwarning("P2P 同步", "P2P 同步未启用，请先在“设置 → P2P 同步 → P2P 同步设置”中启用。")
+            return
+        self.p2p_engine.sync_now()
+        messagebox.showinfo("P2P 同步", "已发起同步，稍后可在“同步状态”中查看结果。")
+    
+    def format_p2p_status(self, status):
+        """把状态字典格式化成可读文本"""
+        if not status:
+            return "P2P 同步未运行。\n\n请在“设置 → P2P 同步 → P2P 同步设置”中启用。"
+        lines = [
+            f"运行状态: {'运行中' if status.get('running') else '已停止'}",
+            f"设备名称: {status.get('device_name', '')}",
+            f"设备标识: {status.get('device_id', '')}",
+            f"UDP 端口: {status.get('udp_port', '')}    HTTP 端口: {status.get('http_port', '')}",
+            f"中继地址: {status.get('relay_url') or '未配置（仅局域网直连）'}",
+            f"中继状态: {'已连通' if status.get('relay_online') else ('配置但不可达' if status.get('relay_url') else '未配置')}",
+            f"累计: 应用 {status.get('applied', 0)} / 跳过 {status.get('skipped', 0)} / 删除 {status.get('deleted', 0)}",
+            f"最近同步: {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(status['last_sync'])) if status.get('last_sync') else '尚未同步'}",
+            f"最近方式: {status.get('last_mode') or '-'}",
+            f"最近结果: {status.get('last_message') or '-'}",
+            "",
+            "已连接设备:",
+        ]
+        peers = status.get("peers") or {}
+        if not peers:
+            lines.append("  （暂无）")
+        for peer_id, info in peers.items():
+            try:
+                when = time.strftime('%H:%M:%S', time.localtime(info.get("time", 0)))
+            except (ValueError, OSError):
+                when = "-"
+            lines.append(f"  {peer_id[:8]}  {info.get('mode', '')}  {when}  "
+                         f"应用{info.get('applied', 0)}/跳过{info.get('skipped', 0)}")
+        return "\n".join(lines)
+    
+    def show_p2p_status(self):
+        """显示 P2P 同步状态窗口"""
+        win = tk.Toplevel(self.root)
+        win.title("P2P 同步状态")
+        win.geometry("600x400")
+        
+        frame = ttk.Frame(win, padding=12)
+        frame.pack(fill=tk.BOTH, expand=True)
+        
+        text = tk.Text(frame, font=("Consolas", 10), wrap=tk.WORD)
+        text.pack(fill=tk.BOTH, expand=True)
+        
+        def refresh():
+            text.delete("1.0", tk.END)
+            text.insert(tk.END, self.format_p2p_status(getattr(self, "p2p_status", {})))
+        
+        def sync_now():
+            if getattr(self, "p2p_engine", None):
+                self.p2p_engine.sync_now()
+                refresh()
+        
+        button_row = ttk.Frame(frame)
+        button_row.pack(fill=tk.X, pady=(8, 0))
+        ttk.Button(button_row, text="关闭", command=win.destroy).pack(side=tk.RIGHT)
+        ttk.Button(button_row, text="立即同步", command=sync_now).pack(side=tk.RIGHT, padx=6)
+        ttk.Button(button_row, text="刷新", command=refresh).pack(side=tk.RIGHT)
+        
+        refresh()
+    
+    def show_p2p_config_dialog(self):
+        """P2P 同步设置对话框"""
+        config = configparser.ConfigParser()
+        config_path = self.get_p2p_config_path()
+        if os.path.exists(config_path):
+            config.read(config_path, encoding="utf-8")
+        if "P2P" not in config:
+            config["P2P"] = {}
+        section = config["P2P"]
+        
+        win = tk.Toplevel(self.root)
+        win.title("P2P 同步设置")
+        win.geometry("560x380")
+        win.resizable(False, False)
+        
+        frame = ttk.Frame(win, padding=20)
+        frame.pack(fill=tk.BOTH, expand=True)
+        
+        enabled_var = tk.BooleanVar(value=section.getboolean("enabled", fallback=False))
+        name_var = tk.StringVar(value=section.get("device_name", "主控电脑"))
+        relay_var = tk.StringVar(value=section.get("relay_url", ""))
+        udp_var = tk.StringVar(value=section.get("udp_port", "4571"))
+        http_var = tk.StringVar(value=section.get("http_port", "4572"))
+        interval_var = tk.StringVar(value=section.get("sync_interval", "60"))
+        
+        ttk.Checkbutton(frame, text="启用 P2P 同步（局域网自动发现，跨网需配置轻量中继）",
+                        variable=enabled_var).pack(anchor=tk.W, pady=(0, 10))
+        
+        for label, var in (("设备名称:", name_var), ("中继地址:", relay_var),
+                           ("UDP 端口:", udp_var), ("HTTP 端口:", http_var),
+                           ("同步间隔(秒):", interval_var)):
+            row = ttk.Frame(frame)
+            row.pack(fill=tk.X, pady=4)
+            ttk.Label(row, text=label, width=12).pack(side=tk.LEFT)
+            ttk.Entry(row, textvariable=var).pack(side=tk.LEFT, fill=tk.X, expand=True)
+        
+        ttk.Label(frame, text="中继地址示例: http://服务器IP:4570（服务器上运行 relay_server.py）",
+                  foreground="#666").pack(anchor=tk.W, pady=(6, 0))
+        device_id = section.get("device_id", "") or "（首次运行自动生成）"
+        ttk.Label(frame, text=f"设备标识: {device_id}", foreground="#666").pack(anchor=tk.W, pady=(4, 0))
+        
+        def save():
+            def parse_port(var):
+                try:
+                    value = int(var.get().strip())
+                except ValueError:
+                    return None
+                return value if 0 < value < 65536 else None
+            
+            udp_port = parse_port(udp_var)
+            http_port = parse_port(http_var)
+            if udp_port is None or http_port is None:
+                messagebox.showwarning("提示", "端口必须是 1-65535 的数字")
+                return
+            if udp_port == http_port:
+                messagebox.showwarning("提示", "UDP 端口与 HTTP 端口不能相同")
+                return
+            try:
+                interval = max(15, int(interval_var.get().strip() or "60"))
+            except ValueError:
+                messagebox.showwarning("提示", "同步间隔必须是数字")
+                return
+            
+            config["P2P"]["enabled"] = "True" if enabled_var.get() else "False"
+            config["P2P"]["device_name"] = name_var.get().strip() or "主控电脑"
+            config["P2P"]["relay_url"] = relay_var.get().strip()
+            config["P2P"]["udp_port"] = str(udp_port)
+            config["P2P"]["http_port"] = str(http_port)
+            config["P2P"]["sync_interval"] = str(interval)
+            try:
+                with open(config_path, "w", encoding="utf-8") as fh:
+                    config.write(fh)
+            except OSError as exc:
+                messagebox.showerror("错误", f"保存配置失败: {exc}")
+                return
+            
+            self.stop_p2p_sync()
+            self.init_p2p_sync()
+            messagebox.showinfo("提示", "P2P 同步配置已保存")
+            win.destroy()
+        
+        button_row = ttk.Frame(frame)
+        button_row.pack(fill=tk.X, pady=(16, 0))
+        ttk.Button(button_row, text="保存", command=save).pack(side=tk.RIGHT)
+        ttk.Button(button_row, text="取消", command=win.destroy).pack(side=tk.RIGHT, padx=6)
         
     
     # ========== 客户端更新相关 ==========
@@ -5448,7 +5963,7 @@ class RollCallApp:
                 self.root.after(0, lambda: messagebox.showinfo("检查更新", "当前已是最新版本"))
                 
         except Exception as e:
-            self.root.after(0, lambda: messagebox.showerror("检查更新失败", str(e)))
+            self.root.after(0, lambda e=e: messagebox.showerror("检查更新失败", str(e)))
     
     def _check_update(self):
         try:
@@ -5485,14 +6000,14 @@ class RollCallApp:
             else:
                 self.root.after(0, lambda: messagebox.showinfo("检查更新", data.get("message", "当前已是最新版本")))
         except Exception as e:
-            self.root.after(0, lambda: messagebox.showerror("检查更新失败", str(e)))
+            self.root.after(0, lambda e=e: messagebox.showerror("检查更新失败", str(e)))
     
     def _download_and_install_update(self, package_file: str):
         try:
             if not package_file:
                 self.root.after(0, lambda: messagebox.showerror("更新失败", "未获取到更新包文件名"))
                 return
-            import zipfile, shutil
+            import zipfile
             from pathlib import Path
             
             url = f"{API_BASE_URL}/api/client/download_update/{package_file}"
@@ -5522,419 +6037,23 @@ class RollCallApp:
             
             self.root.after(0, lambda: messagebox.showinfo("更新完成", "更新已安装，请重启软件生效。"))
         except Exception as e:
-            self.root.after(0, lambda: messagebox.showerror("更新失败", str(e)))
+            self.root.after(0, lambda e=e: messagebox.showerror("更新失败", str(e)))
     # ========== 客户端更新相关 结束 ==========
     
-    def on_window_close(self):
-        """处理窗口关闭按钮点击事件，显示提示信息"""
-        messagebox.showinfo("提示", "退出请点下面的结束按钮退出")
-        
     def on_exit(self):
         """退出程序时检查是否已生成表单，并关闭数据库连接和窗口"""
         # 询问用户是否已生成表单
         result = messagebox.askyesno("确认退出", "是否已经生成表单？\n点击'是'将关闭程序，点击'否'将返回程序。")
         
         if result:  # 用户确认已生成表单
+            # 关闭手机点名批次，停止手机提交
+            self.close_mobile_session()
             # 创建倒计时上传窗口
             self.show_exit_countdown()
         # 如果用户点击"否"，则不执行任何操作，返回程序
-    
-    def load_shortcut_config(self):
-        """加载快捷键配置"""
-        try:
-            config = configparser.ConfigParser()
-            config_file = "app_config.ini"
-            
-            if os.path.exists(config_file):
-                config.read(config_file, encoding='utf-8')
-                if "Shortcuts" in config:
-                    self.shortcuts = dict(config["Shortcuts"])
-                else:
-                    self.shortcuts = DEFAULT_SHORTCUTS.copy()
-                    # 保存默认配置到文件
-                    config["Shortcuts"] = self.shortcuts
-                    with open(config_file, "w", encoding='utf-8') as f:
-                        config.write(f)
-            else:
-                self.shortcuts = DEFAULT_SHORTCUTS.copy()
-                # 保存默认配置到新文件
-                config["Shortcuts"] = self.shortcuts
-                with open(config_file, "w", encoding='utf-8') as f:
-                    config.write(f)
-        except Exception as e:
-            print(f"加载快捷键配置失败: {e}")
-            self.shortcuts = DEFAULT_SHORTCUTS.copy()
-        
-        # 在UI组件创建后更新按钮快捷键显示
-        # 使用after方法确保在UI初始化完成后调用
-        self.root.after(100, self.update_button_shortcuts)
-    
-    def save_shortcut_config(self):
-        """保存快捷键配置"""
-        try:
-            config = configparser.ConfigParser()
-            config_file = "app_config.ini"
-            
-            if os.path.exists(config_file):
-                config.read(config_file, encoding='utf-8')
-            else:
-                config["Settings"] = {"api_base_url": API_BASE_URL}
-            
-            config["Shortcuts"] = self.shortcuts
-            
-            with open(config_file, "w", encoding='utf-8') as f:
-                config.write(f)
-            
-            # 保存成功后更新按钮显示
-            self.update_button_shortcuts()
-            return True
-        except Exception as e:
-            print(f"保存快捷键配置失败: {e}")
-            return False
-    
-    def bind_shortcuts(self):
-        """绑定快捷键"""
-        try:
-            # 解除之前的绑定
-            self.unbind_all_shortcuts()
-            
-            # 动态绑定快捷键 - 根据设置而非硬编码
-            for action, shortcut in self.shortcuts.items():
-                if not shortcut:
-                    continue
-                    
-                # 获取对应的处理方法
-                handler = self._get_shortcut_handler(action)
-                if handler:
-                    self.root.bind(f"<{shortcut}>", handler)
-                    print(f"已绑定快捷键: {action} -> {shortcut}")
-                else:
-                    print(f"警告: 未找到快捷键处理器: {action}")
-                    
-        except Exception as e:
-            print(f"绑定快捷键失败: {e}")
-    
-    def _get_shortcut_handler(self, action):
-        """根据动作名称获取对应的处理方法"""
-        # 动作到处理方法的映射
-        action_handlers = {
-            "fetch_call_sign": lambda e: self.trigger_fetch_call_sign(),
-            "delete_selected": lambda e: self.delete_selected(),
-            "export_records": lambda e: self.export_records(),
-            "clear_history": lambda e: self.clear_history(),
-            "show_history": lambda e: self.show_history(),
-            "search_records": lambda e: self.search_roll_call_records(),
-        }
-        
-        # 处理备选框快捷键
-        if action.startswith("alternative_"):
-            try:
-                index = int(action.split("_")[1]) - 1  # 获取备选框索引（0-4）
-                return lambda e, idx=index: self.trigger_alternative_entry(idx)
-            except (ValueError, IndexError):
-                print(f"警告: 无效的备选框动作: {action}")
-                return None
-        
-        # 返回对应的处理方法
-        return action_handlers.get(action)
-    
-    def unbind_all_shortcuts(self):
-        """解除所有快捷键绑定"""
-        try:
-            for action, shortcut in self.shortcuts.items():
-                if shortcut:
-                    self.root.unbind(f"<{shortcut}>")
-        except Exception as e:
-            print(f"解除快捷键绑定失败: {e}")
-    
-    def trigger_fetch_call_sign(self):
-        """触发抓取呼号功能"""
-        try:
-            # 检查是否已连接盒子（通过检查pistar_tester是否存在）
-            if hasattr(self, 'pistar_tester') and self.pistar_tester is not None:
-                self.pistar_run_test()
-            else:
-                messagebox.showinfo("提示", "抓取呼号功能当前不可用，请先连接数字盒子")
-        except Exception as e:
-            print(f"触发抓取呼号失败: {e}")
-    
-    def trigger_alternative_entry(self, index):
-        """触发备选框快捷键，将对应备选框的呼号填充到主呼号输入框"""
-        try:
-            if hasattr(self, 'alternative_entries') and 0 <= index < len(self.alternative_entries):
-                call_sign = self.alternative_entries[index].get().strip()
-                if call_sign:
-                    self.call_sign_var.set(call_sign)
-                    # 聚焦到主呼号输入框
-                    if hasattr(self, 'call_sign_entry'):
-                        self.call_sign_entry.focus()
-                        # 选中输入框中的文本，方便用户修改
-                        self.call_sign_entry.selection_range(0, tk.END)
-                else:
-                    # 如果备选框为空，显示提示
-                    print(f"备选框 {index + 1} 为空")
-            else:
-                print(f"备选框 {index + 1} 不存在")
-        except Exception as e:
-            print(f"触发备选框快捷键失败: {e}")
-    
-
-    
-    def update_button_shortcuts(self):
-        """更新按钮文本显示快捷键"""
-        try:
-            # 更新抓取呼号按钮
-            if hasattr(self, 'pistar_test_button'):
-                fetch_shortcut = self.shortcuts.get("fetch_call_sign", "")
-                if fetch_shortcut:
-                    original_text = self.pistar_test_button.cget("text").split(" (")[0]
-                    self.pistar_test_button.config(text=f"{original_text} ({fetch_shortcut})")
-            
-            # 更新添加记录按钮
-            if hasattr(self, 'add_button'):
-                add_shortcut = self.shortcuts.get("add_record", "")
-                if add_shortcut:
-                    original_text = self.add_button.cget("text").split(" (")[0]
-                    self.add_button.config(text=f"{original_text} ({add_shortcut})")
-            
-            # 更新删除选中按钮
-            if hasattr(self, 'delete_button'):
-                delete_shortcut = self.shortcuts.get("delete_selected", "")
-                if delete_shortcut:
-                    original_text = self.delete_button.cget("text").split(" (")[0]
-                    self.delete_button.config(text=f"{original_text} ({delete_shortcut})")
-            
-            # 更新生成表单按钮
-            if hasattr(self, 'export_button'):
-                export_shortcut = self.shortcuts.get("export_records", "")
-                if export_shortcut:
-                    original_text = self.export_button.cget("text").split(" (")[0]
-                    self.export_button.config(text=f"{original_text} ({export_shortcut})")
-            
-            # 更新历史记录管理按钮
-            if hasattr(self, 'history_button'):
-                history_shortcut = self.shortcuts.get("show_history", "")
-                if history_shortcut:
-                    original_text = self.history_button.cget("text").split(" (")[0]
-                    self.history_button.config(text=f"{original_text} ({history_shortcut})")
-            
-            # 更新历史点名查询按钮
-            if hasattr(self, 'search_button'):
-                search_shortcut = self.shortcuts.get("search_records", "")
-                if search_shortcut:
-                    original_text = self.search_button.cget("text").split(" (")[0]
-                    self.search_button.config(text=f"{original_text} ({search_shortcut})")
-            
-            # 更新清空历史按钮
-            if hasattr(self, 'clear_history_button'):
-                clear_shortcut = self.shortcuts.get("clear_history", "")
-                if clear_shortcut:
-                    original_text = self.clear_history_button.cget("text").split(" (")[0]
-                    self.clear_history_button.config(text=f"{original_text} ({clear_shortcut})")
-            
-            print("✅ 按钮快捷键显示已更新")
-        except Exception as e:
-            print(f"❌ 更新按钮快捷键显示失败: {e}")
-    
-    def capture_shortcut(self, event, action, var):
-        """捕获快捷键输入"""
-        # 忽略单独的修饰键
-        if event.keysym in ["Control_L", "Control_R", "Alt_L", "Alt_R", "Shift_L", "Shift_R", "Caps_Lock", "Tab"]:
-            return
-        
-        # 构建快捷键字符串
-        parts = []
-        if event.state & 0x4:  # Ctrl
-            parts.append("Control")
-        if event.state & 0x8:  # Alt
-            parts.append("Alt")
-        if event.state & 0x1:  # Shift
-            parts.append("Shift")
-        
-        # 添加主键
-        key = event.keysym
-        if len(key) == 1:  # 单个字符
-            key = key.upper()
-        parts.append(key)
-        
-        # 组合快捷键
-        if len(parts) > 1:
-            shortcut = "-".join(parts)
-        else:
-            shortcut = parts[0]
-        
-        # 设置值
-        var.set(shortcut)
-        
-        # 阻止默认行为
-        return "break"
-    
-    def show_shortcut_settings(self):
-        """显示快捷键设置窗口"""
-        # 创建设置窗口
-        settings_window = tk.Toplevel(self.root)
-        settings_window.title("快捷键设置")
-        settings_window.geometry("700x500")
-        settings_window.resizable(False, False)
-        settings_window.transient(self.root)
-        settings_window.grab_set()
-        
-        # 创建框架
-        main_frame = ttk.Frame(settings_window, padding="20")
-        main_frame.pack(fill=tk.BOTH, expand=True)
-        
-        # 标题
-        title_label = ttk.Label(main_frame, text="快捷键设置", font=("SimHei", 12, "bold"))
-        title_label.grid(row=0, column=0, columnspan=2, pady=(0, 20))
-        
-        # 快捷键映射 - 分为左右两列
-        left_actions = {
-            "fetch_call_sign": "抓取呼号",
-            "delete_selected": "删除选中",
-            "export_records": "生成表单",
-            "clear_history": "清空历史",
-            "show_history": "历史记录管理",
-            "search_records": "历史点名查询"
-        }
-        
-        right_actions = {
-            "alternative_1": "备选框1",
-            "alternative_2": "备选框2",
-            "alternative_3": "备选框3",
-            "alternative_4": "备选框4",
-            "alternative_5": "备选框5"
-        }
-        
-        # 创建左侧框架 - 主要功能快捷键
-        left_frame = ttk.LabelFrame(main_frame, text="主要功能快捷键", padding="10")
-        left_frame.grid(row=1, column=0, padx=(0, 10), sticky="nsew")
-        
-        # 创建右侧框架 - 备选框快捷键
-        right_frame = ttk.LabelFrame(main_frame, text="备选框快捷键", padding="10")
-        right_frame.grid(row=1, column=1, padx=(10, 0), sticky="nsew")
-        
-        # 配置列权重
-        main_frame.grid_columnconfigure(0, weight=1)
-        main_frame.grid_columnconfigure(1, weight=1)
-        
-        # 创建输入框存储变量
-        shortcut_vars = {}
-        
-        # 调试：打印当前快捷键配置
-        print(f"调试：当前快捷键配置: {self.shortcuts}")
-        
-        # 创建左侧快捷键设置
-        left_row = 0
-        for action, name in left_actions.items():
-            # 功能名称标签
-            ttk.Label(left_frame, text=f"{name}:").grid(row=left_row, column=0, padx=5, pady=6, sticky=tk.W)
-            
-            # 快捷键输入框 - 确保正确获取当前配置
-            current_shortcut = self.shortcuts.get(action, "")
-            print(f"调试：{action} -> {name}: '{current_shortcut}'")
-            var = tk.StringVar(value=current_shortcut)
-            shortcut_vars[action] = var
-            shortcut_entry = ttk.Entry(left_frame, textvariable=var, width=15)
-            shortcut_entry.grid(row=left_row, column=1, padx=5, pady=6, sticky=tk.W)
-            
-            # 绑定快捷键捕获事件
-            shortcut_entry.bind("<KeyPress>", lambda e, a=action, v=var: self.capture_shortcut(e, a, v))
-            
-            left_row += 1
-        
-        # 创建右侧备选框快捷键设置
-        right_row = 0
-        for action, name in right_actions.items():
-            # 功能名称标签
-            ttk.Label(right_frame, text=f"{name}:").grid(row=right_row, column=0, padx=5, pady=6, sticky=tk.W)
-            
-            # 快捷键输入框 - 确保正确获取当前配置
-            current_shortcut = self.shortcuts.get(action, "")
-            print(f"调试：{action} -> {name}: '{current_shortcut}'")
-            var = tk.StringVar(value=current_shortcut)
-            shortcut_vars[action] = var
-            shortcut_entry = ttk.Entry(right_frame, textvariable=var, width=15)
-            shortcut_entry.grid(row=right_row, column=1, padx=5, pady=6, sticky=tk.W)
-            
-            # 绑定快捷键捕获事件
-            shortcut_entry.bind("<KeyPress>", lambda e, a=action, v=var: self.capture_shortcut(e, a, v))
-            
-            # 添加快捷键提示
-            ttk.Label(right_frame, text="(数字键1-5)", font=("SimHei", 8), foreground="gray").grid(
-                row=right_row, column=2, padx=5, pady=6, sticky=tk.W)
-            
-            right_row += 1
-        
-        # 添加备选框使用说明
-        help_text = "使用说明：\n" \
-                   "1. 确保处于数字台网模式\n" \
-                   "2. 备选框中有呼号时按F1-F5快速选择\n" \
-                   "3. 呼号将自动填充到主输入框"
-        help_label = ttk.Label(right_frame, text=help_text, font=("SimHei", 9), 
-                               foreground="blue", justify=tk.LEFT)
-        help_label.grid(row=right_row, column=0, columnspan=3, padx=5, pady=(10, 0), sticky=tk.W)
-        
-        # 分隔线
-        ttk.Separator(main_frame, orient='horizontal').grid(row=2, column=0, columnspan=2, sticky='ew', pady=20)
-        
-        # 按钮框架
-        button_frame = ttk.Frame(main_frame)
-        button_frame.grid(row=3, column=0, columnspan=2, pady=10)
-        
-        # 合并所有动作用于恢复默认
-        all_actions = {**left_actions, **right_actions}
-        
-        # 恢复默认按钮
-        def restore_defaults():
-            for action in all_actions.keys():
-                shortcut_vars[action].set(DEFAULT_SHORTCUTS.get(action, ""))
-        
-        ttk.Button(button_frame, text="恢复默认", command=restore_defaults).pack(side=tk.LEFT, padx=5)
-        
-        # 确定按钮
-        def save_settings():
-            # 检查快捷键冲突
-            used_shortcuts = set()
-            for action, var in shortcut_vars.items():
-                shortcut = var.get().strip().upper()
-                if shortcut:
-                    if shortcut in used_shortcuts:
-                        messagebox.showerror("错误", f"快捷键 '{shortcut}' 被重复设置！")
-                        return
-                    used_shortcuts.add(shortcut)
-            
-            # 保存配置
-            for action, var in shortcut_vars.items():
-                shortcut = var.get().strip()
-                if shortcut:
-                    self.shortcuts[action] = shortcut
-                elif action in self.shortcuts:
-                    del self.shortcuts[action]
-            
-            # 保存到配置文件
-            if self.save_shortcut_config():
-                # 重新绑定快捷键
-                self.bind_shortcuts()
-                messagebox.showinfo("成功", "快捷键设置已保存！")
-                settings_window.destroy()
-            else:
-                messagebox.showerror("错误", "保存快捷键设置失败！")
-        
-        ttk.Button(button_frame, text="确定", command=save_settings).pack(side=tk.LEFT, padx=5)
-        
-        # 取消按钮
-        ttk.Button(button_frame, text="取消", command=settings_window.destroy).pack(side=tk.LEFT, padx=5)
-        
-        # 居中窗口
-        settings_window.update_idletasks()
-        width = settings_window.winfo_width()
-        height = settings_window.winfo_height()
-        x = (settings_window.winfo_screenwidth() // 2) - (width // 2)
-        y = (settings_window.winfo_screenheight() // 2) - (height // 2)
-        settings_window.geometry(f"{width}x{height}+{x}+{y}")
             
     def show_exit_countdown(self):
-        """显示退出倒计时窗口，并在倒计时期间上传主控呼号数据库"""
+        """显示退出倒计时窗口"""
         # 创建倒计时窗口
         countdown_window = tk.Toplevel(self.root)
         countdown_window.title("程序退出中")
@@ -5950,14 +6069,7 @@ class RollCallApp:
         y = (countdown_window.winfo_screenheight() // 2) - (height // 2)
         countdown_window.geometry('{}x{}+{}+{}'.format(width, height, x, y))
         
-        # 检查是否设置了主控呼号
-        operator_call_sign = self.operator_call_sign_var.get().strip()
-        if operator_call_sign:
-            # 如果设置了主控呼号，显示上传提示
-            message_text = "正在上传主控呼号数据库，请稍候..."
-        else:
-            # 如果未设置主控呼号，显示无需上传提示
-            message_text = "未设置主控呼号，无需上传，请等待关闭程序"
+        message_text = "正在关闭程序，请稍候..."
         
         # 添加提示标签
         ttk.Label(countdown_window, text=message_text, 
@@ -5974,15 +6086,9 @@ class RollCallApp:
         
         # 初始化倒计时
         countdown_seconds = 5
-        upload_started = False
         
         def update_countdown():
-            nonlocal countdown_seconds, upload_started
-            
-            # 开始上传数据库（只在第一次执行时上传）
-            if not upload_started:
-                upload_started = True
-                self.upload_call_sign_database_during_exit()
+            nonlocal countdown_seconds
             
             countdown_seconds -= 1
             countdown_var.set(f"倒计时: {countdown_seconds} 秒")
@@ -5991,6 +6097,9 @@ class RollCallApp:
                 countdown_window.after(1000, update_countdown)
             else:
                 # 倒计时结束，关闭程序
+                # 先补传一次呼号库，再停止 P2P 同步引擎，避免其继续占用数据库
+                self.flush_library_sync()
+                self.stop_p2p_sync()
                 try:
                     # 关闭数据库连接
                     self.conn.close()
@@ -6007,188 +6116,6 @@ class RollCallApp:
         # 开始倒计时
         countdown_window.after(1000, update_countdown)
         
-    def upload_call_sign_database_during_exit(self):
-        """在退出时上传主控呼号数据库到服务器"""
-        try:
-            # 检查API基础URL是否配置
-            if not API_BASE_URL or API_BASE_URL == 'http://localhost:4567':
-                print("API服务器地址未正确配置，无法上传数据库")
-                self.show_api_config_prompt()
-                return False
-            
-            # 获取当前主控呼号
-            operator_call_sign = self.operator_call_sign_var.get().strip().upper()
-            if not operator_call_sign:
-                print("未设置主控呼号，无法上传数据库")
-                return False
-            
-            # 主控呼号数据库路径
-            db_filename = f"{operator_call_sign}.db"
-            
-            # 检查数据库文件是否存在
-            if not os.path.exists(db_filename):
-                print(f"主控呼号数据库文件 {db_filename} 不存在，无法上传")
-                return False
-            
-            # 准备上传数据
-            with open(db_filename, 'rb') as f:
-                file_content = f.read()
-            
-            files = {'file': (db_filename, io.BytesIO(file_content), 'application/octet-stream')}
-            data = {
-                'upload_time': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
-                'operator_call_sign': operator_call_sign,
-                'password': self.get_upload_password()
-            }
-            
-            upload_url = f"{API_BASE_URL}/api/upload_call_sign_library"
-            print(f"尝试上传数据库到: {upload_url}")
-            
-            # 测试连接是否可用
-            test_url = f"{API_BASE_URL}/api/test_connection"
-            try:
-                test_response = requests.get(test_url, timeout=5)
-                if test_response.status_code != 200:
-                    print(f"API服务器连接测试失败: {test_response.status_code}")
-                    self.show_api_config_prompt()
-                    return False
-            except Exception as e:
-                print(f"无法连接到API服务器: {str(e)}")
-                self.show_api_config_prompt()
-                return False
-            
-            # 发送上传请求
-            response = requests.post(upload_url, files=files, data=data, timeout=30)
-            
-            print(f"服务器响应状态码: {response.status_code}")
-            print(f"服务器响应内容: {response.text[:200]}")
-            
-            if response.status_code == 200:
-                try:
-                    result = response.json()
-                    if result.get('success'):
-                        print(f"数据库上传成功: 添加 {result.get('records_added', 0)} 条记录, 更新 {result.get('records_updated', 0)} 条记录")
-                        return True
-                    else:
-                        print(f"数据库上传失败: {result.get('error', '未知错误')}")
-                        return False
-                except ValueError:
-                    print("数据库上传失败: 无法解析服务器返回的JSON数据")
-                    return False
-            else:
-                print(f"数据库上传失败: 服务器返回错误状态码 {response.status_code}")
-                self.show_api_config_prompt()
-                return False
-                
-        except requests.exceptions.RequestException as e:
-            print(f"上传数据库时发生网络错误: {str(e)}")
-            self.show_api_config_prompt()
-            return False
-        except Exception as e:
-            print(f"上传数据库时发生未知错误: {str(e)}")
-            return False
-    
-    def show_api_config_prompt(self):
-        """显示API配置提示"""
-        answer = messagebox.askyesno(
-            "API配置错误",
-            "无法连接到API服务器，是否要立即配置API设置？",
-            parent=self.root
-        )
-        if answer:
-            show_api_config_dialog()
-
-    def check_api_availability(self):
-        """检查API接口可用性"""
-        try:
-            if not API_BASE_URL or API_BASE_URL == 'http://localhost:4567':
-                return {
-                    'available': False,
-                    'message': 'API服务器地址未配置或仍为默认值'
-                }
-
-            # 测试基础连接
-            test_url = f"{API_BASE_URL}/api/test_connection"
-            try:
-                response = requests.get(test_url, timeout=5)
-                if response.status_code != 200:
-                    return {
-                        'available': False,
-                        'message': f'API服务器连接测试失败(状态码:{response.status_code})'
-                    }
-            except Exception as e:
-                return {
-                    'available': False,
-                    'message': f'无法连接到API服务器: {str(e)}'
-                }
-
-            # 测试上传接口（安全模式，不执行实际写入）
-            upload_url = f"{API_BASE_URL}/api/upload_call_sign_library"
-            try:
-                # 发送测试请求，包含test_mode参数确保不会写入数据库
-                test_data = {
-                    'test_mode': True,
-                    'upload_time': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
-                    'operator_call_sign': 'TEST_CALL',
-                    'password': self.get_upload_password()
-                }
-                response = requests.post(upload_url, json=test_data, timeout=5)
-                
-                if response.status_code == 404:
-                    return {
-                        'available': False,
-                        'message': '上传接口未找到(404)'
-                    }
-                elif response.status_code != 200:
-                    return {
-                        'available': False,
-                        'message': f'上传接口返回异常状态码: {response.status_code}'
-                    }
-                
-                # 检查响应内容确认测试模式
-                try:
-                    result = response.json()
-                    if result.get('test_mode'):
-                        return {
-                            'available': True,
-                            'message': 'API接口测试通过(测试模式)'
-                        }
-                    else:
-                        return {
-                            'available': False,
-                            'message': 'API接口未启用测试模式'
-                        }
-                except ValueError:
-                    return {
-                        'available': False,
-                        'message': '无法解析服务器响应'
-                    }
-                
-            except Exception as e:
-                return {
-                    'available': False,
-                    'message': f'上传接口测试失败: {str(e)}'
-                }
-
-        except Exception as e:
-            return {
-                'available': False,
-                'message': f'API检查过程中发生错误: {str(e)}'
-            }
-
-    def test_upload_api_safely(self):
-        """安全测试上传API（不执行实际写入操作）"""
-        result = self.check_api_availability()
-        
-        if result['available']:
-            message = f"API接口测试成功\n{result['message']}\n服务器地址: {API_BASE_URL}"
-            messagebox.showinfo("API测试结果", message)
-        else:
-            message = f"API接口测试失败\n原因: {result['message']}\n当前配置的服务器地址: {API_BASE_URL}"
-            messagebox.showerror("API测试结果", message)
-        
-        return result['available']
-
 
 def show_agreement_dialog():
     """显示共享协议确认窗口"""
@@ -6288,547 +6215,6 @@ def show_agreement_dialog():
     return user_agreed[0]
 
 
-def test_api_connection(api_url):
-    """测试API连接是否正常
-    返回元组: (是否成功, 错误信息或成功信息)
-    """
-    try:
-        # 构建测试URL
-        test_url = f"{api_url}/api/test_connection"
-        
-        # 发送测试请求，设置较短的超时时间
-        response = requests.get(test_url, timeout=5)
-        
-        if response.status_code == 200:
-            try:
-                data = response.json()
-                if data.get('success'):
-                    return True, f"API连接成功，服务器版本: {data.get('version', '未知')}"
-                else:
-                    return False, f"API连接成功，但返回错误: {data.get('error', '未知错误')}"
-            except ValueError:
-                return False, "API返回数据格式错误，无法解析JSON"
-        elif response.status_code == 404:
-            return False, f"API连接失败，服务器返回404错误 (资源未找到)"
-        else:
-            return False, f"API连接失败，服务器返回状态码: {response.status_code}"
-    except requests.exceptions.ConnectionError:
-        return False, f"无法连接到服务器，请检查网络连接或URL是否正确"
-    except requests.exceptions.Timeout:
-        return False, "API连接超时，请检查网络连接"
-    except Exception as e:
-        return False, f"API连接时发生未知错误: {str(e)}"
-
-
-def save_api_base_url(api_url):
-    """保存API基础URL到配置文件"""
-    config = configparser.ConfigParser()
-    config_file = "app_config.ini"
-    
-    # 读取现有配置
-    if os.path.exists(config_file):
-        config.read(config_file, encoding='utf-8')
-    
-    # 确保Settings节存在
-    if "Settings" not in config:
-        config["Settings"] = {}
-    
-    # 更新API URL
-    config["Settings"]["api_base_url"] = api_url
-    
-    # 保存配置
-    with open(config_file, "w") as f:
-        config.write(f)
-
-
-def read_sync_config():
-    """读取配置文件中的数据同步设置"""
-    config = configparser.ConfigParser()
-    config_file = "app_config.ini"
-    sync_enabled = True
-    auto_sync = True
-    sync_interval = 3600  # 默认1小时
-    
-    if os.path.exists(config_file):
-        config.read(config_file, encoding='utf-8')
-        if "Settings" in config:
-            # 检查是否启用数据同步
-            if "sync_data" in config["Settings"]:
-                sync_enabled = config["Settings"]["sync_data"].lower() == "true"
-            # 检查是否自动同步
-            if "auto_sync" in config["Settings"]:
-                auto_sync = config["Settings"]["auto_sync"].lower() == "true"
-            # 检查同步间隔
-            if "sync_interval" in config["Settings"]:
-                try:
-                    sync_interval = int(config["Settings"]["sync_interval"])
-                except ValueError:
-                    pass
-    
-    return {
-        "sync_enabled": sync_enabled,
-        "auto_sync": auto_sync,
-        "sync_interval": sync_interval
-    }
-def get_local_database_version():
-    """获取本地数据库的版本信息（最后更新时间）"""
-    try:
-        # 连接本地数据库
-        local_conn = sqlite3.connect(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'call_sign_history.db'))
-        local_cursor = local_conn.cursor()
-        
-        # 检查call_sign_library表是否存在
-        local_cursor.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name='call_sign_library'"
-        )
-        table_exists = local_cursor.fetchone()
-        
-        if table_exists:
-            # 尝试获取表中最后更新的记录（如果有的话）
-            local_cursor.execute("SELECT MAX(call_sign) FROM call_sign_library")
-            max_call_sign = local_cursor.fetchone()[0]
-            
-            # 如果本地没有记录，返回空字符串
-            if not max_call_sign:
-                local_conn.close()
-                return ""
-            
-            # 使用最后一个呼号的哈希值作为版本标识
-            # 这不是完美的解决方案，但可以在没有last_updated字段的情况下简单判断
-            version_hash = hashlib.md5(max_call_sign.encode()).hexdigest()
-            
-            # 读取本地保存的版本文件
-            version_file = "database_version.txt"
-            if os.path.exists(version_file):
-                with open(version_file, 'r') as f:
-                    saved_version = f.read().strip()
-                    if saved_version:
-                        local_conn.close()
-                        return saved_version
-            
-            # 如果没有保存的版本文件，返回哈希值
-            local_conn.close()
-            return version_hash
-        else:
-            # 如果表不存在，返回空字符串
-            local_conn.close()
-            return ""
-    except Exception as e:
-        print(f"获取本地数据库版本时发生错误: {str(e)}")
-        return ""
-
-def save_database_version(version):
-    """保存数据库版本信息到本地文件"""
-    try:
-        version_file = "database_version.txt"
-        with open(version_file, 'w') as f:
-            f.write(version)
-    except Exception as e:
-        print(f"保存数据库版本时发生错误: {str(e)}")
-
-def check_database_update_needed():
-    """检查是否需要更新数据库
-    比较本地数据库版本和服务器数据库版本，返回是否需要更新
-    """
-    try:
-        # 获取本地数据库版本
-        local_version = get_local_database_version()
-        
-        # 如果本地没有数据库或版本信息，需要更新
-        if not local_version:
-            return True
-        
-        # 发送请求获取服务器数据库版本
-        print(f"正在连接服务器: {API_BASE_URL}/api/get_database_version")
-        response = requests.get(f"{API_BASE_URL}/api/get_database_version", timeout=10)
-        
-        if response.status_code == 200:
-            server_data = response.json()
-            server_version = server_data.get('last_updated', '')
-            
-            # 如果服务器版本为空，认为需要更新
-            if not server_version:
-                print("服务器返回空版本信息，需要更新")
-                return True
-            
-            # 比较版本信息
-            # 注意：这里的比较逻辑可能需要根据实际情况调整
-            # 当前实现是基于最后更新时间字符串的直接比较
-            if server_version != local_version:
-                # 版本不同，需要更新
-                print(f"版本不同，需要更新。服务器版本: {server_version}, 本地版本: {local_version}")
-                return True
-            else:
-                # 版本相同，不需要更新
-                print("数据库版本与服务器一致，无需更新")
-                return False
-        else:
-            print(f"获取服务器数据库版本失败: 状态码 {response.status_code}, 响应内容: {response.text[:200]}")
-            # 获取失败时，默认需要更新
-            return True
-    except requests.exceptions.Timeout:
-        print("获取服务器数据库版本超时，请检查网络连接")
-        # 超时情况下，默认需要更新
-        return True
-    except requests.exceptions.ConnectionError as e:
-        print(f"无法连接到服务器: {str(e)}")
-        return True
-    except Exception as e:
-        print(f"检查数据库更新时发生错误: {str(e)}")
-        # 发生异常时，默认需要更新
-        return True
-
-
-def show_api_config_dialog():
-    """显示API配置对话框，允许用户测试和修改API URL"""
-    # 创建配置窗口
-    config_window = tk.Toplevel()
-    config_window.title("数据同步配置")
-    config_window.geometry("500x380")
-    config_window.resizable(False, False)
-    config_window.configure(bg="#f0f0f0")
-    
-    # 窗口居中显示
-    config_window.update_idletasks()
-    width = config_window.winfo_width()
-    height = config_window.winfo_height()
-    x = (config_window.winfo_screenwidth() // 2) - (width // 2)
-    y = (config_window.winfo_screenheight() // 2) - (height // 2)
-    config_window.geometry('{}x{}+{}+{}'.format(width, height, x, y))
-    
-    # 创建内容框架
-    content_frame = ttk.Frame(config_window, padding=20)
-    content_frame.pack(fill=tk.BOTH, expand=True)
-    
-    # 添加API URL标签和输入框
-    url_label = ttk.Label(content_frame, text="API服务器地址:", font=("SimHei", 10))
-    url_label.pack(anchor=tk.W, pady=(0, 5))
-    
-    url_var = tk.StringVar(value=API_BASE_URL)
-    url_entry = ttk.Entry(content_frame, textvariable=url_var, width=50, font=("SimHei", 10))
-    url_entry.pack(fill=tk.X, pady=(0, 15))
-    
-    # 添加测试按钮
-    def on_test():
-        test_url = url_var.get().strip()
-        if not test_url:
-            messagebox.showwarning("警告", "请输入有效的API地址")
-            return
-        
-        # 禁用按钮防止重复点击
-        test_button.config(state=tk.DISABLED)
-        status_var.set("正在测试连接...")
-        
-        # 在单独的线程中测试连接，避免UI阻塞
-        def test_in_thread():
-            success, message = test_api_connection(test_url)
-            
-            # 在主线程中更新UI
-            config_window.after(0, lambda: update_test_result(success, message))
-        
-        def update_test_result(success, message):
-            status_var.set(message)
-            test_button.config(state=tk.NORMAL)
-            
-            if success:
-                messagebox.showinfo("测试成功", message)
-            else:
-                messagebox.showerror("测试失败", message)
-        
-        # 启动测试线程
-        test_thread = threading.Thread(target=test_in_thread)
-        test_thread.daemon = True
-        test_thread.start()
-    
-    button_frame = ttk.Frame(content_frame)
-    button_frame.pack(fill=tk.X, pady=(0, 10))
-    
-    test_button = ttk.Button(button_frame, text="测试连接", command=on_test)
-    test_button.pack(side=tk.LEFT)
-    
-    # 添加状态标签
-    status_var = tk.StringVar(value="请点击'测试连接'按钮验证API服务器")
-    status_label = ttk.Label(content_frame, textvariable=status_var, foreground="blue", font=("SimHei", 9, "italic"))
-    status_label.pack(anchor=tk.W, pady=(5, 20))
-    
-    # 添加同步设置区域
-    sync_frame = ttk.LabelFrame(content_frame, text="同步设置")
-    sync_frame.pack(fill=tk.X, pady=(10, 0))
-    
-    # 读取当前同步配置
-    sync_config = read_sync_config()
-    
-    # 启用同步复选框
-    sync_enabled_var = tk.BooleanVar(value=sync_config["sync_enabled"])
-    sync_enabled_check = ttk.Checkbutton(sync_frame, text="启用数据同步", variable=sync_enabled_var)
-    sync_enabled_check.pack(anchor=tk.W, pady=(10, 5), padx=10)
-    
-    # 自动同步复选框
-    auto_sync_var = tk.BooleanVar(value=sync_config["auto_sync"])
-    auto_sync_check = ttk.Checkbutton(sync_frame, text="自动同步数据", variable=auto_sync_var)
-    auto_sync_check.pack(anchor=tk.W, pady=5, padx=10)
-    
-    # 同步间隔标签和输入框
-    interval_frame = ttk.Frame(sync_frame)
-    interval_frame.pack(anchor=tk.W, pady=5, padx=10, fill=tk.X)
-    
-    interval_label = ttk.Label(interval_frame, text="同步间隔(秒):")
-    interval_label.pack(side=tk.LEFT, padx=(0, 10))
-    
-    interval_var = tk.StringVar(value=str(sync_config["sync_interval"]))
-    interval_entry = ttk.Entry(interval_frame, textvariable=interval_var, width=10)
-    interval_entry.pack(side=tk.LEFT)
-    
-    # 保存按钮回调函数
-    def on_save():
-        # 保存API URL
-        new_url = url_var.get().strip()
-        if new_url:
-            save_api_base_url(new_url)
-        
-        # 保存同步设置
-        config = configparser.ConfigParser()
-        config_file = "app_config.ini"
-        
-        # 读取现有配置
-        if os.path.exists(config_file):
-            config.read(config_file, encoding='utf-8')
-        
-        # 确保Settings节存在
-        if "Settings" not in config:
-            config["Settings"] = {}
-        
-        # 更新同步设置
-        config["Settings"]["sync_enabled"] = "true" if sync_enabled_var.get() else "false"
-        config["Settings"]["auto_sync"] = "true" if auto_sync_var.get() else "false"
-        
-        # 验证并保存同步间隔
-        try:
-            interval = int(interval_var.get())
-            if interval > 0:
-                config["Settings"]["sync_interval"] = str(interval)
-        except ValueError:
-            pass
-        
-        # 保存配置
-        with open(config_file, "w") as f:
-            config.write(f)
-        
-        # 显示保存成功消息
-        messagebox.showinfo("保存成功", "配置已保存。重启程序后生效。")
-        config_window.destroy()
-    
-    # 添加底部按钮
-    bottom_frame = ttk.Frame(content_frame)
-    bottom_frame.pack(side=tk.BOTTOM, pady=20)
-    
-    cancel_button = ttk.Button(bottom_frame, text="取消", command=config_window.destroy, width=15)
-    cancel_button.pack(side=tk.RIGHT, padx=(0, 10))
-    
-    save_button = ttk.Button(bottom_frame, text="保存", command=on_save, width=15)
-    save_button.pack(side=tk.RIGHT)
-    
-    # 显示窗口
-    config_window.wait_window()
-
-
-def download_latest_database():
-    """从服务器下载最新的呼号数据库，添加重试逻辑"""
-    global API_BASE_URL
-    max_retries = 3  # 最大重试次数
-    retry_count = 0
-    last_error = ""
-    
-    while retry_count < max_retries:
-        try:
-            # 先检查是否需要更新数据库
-            if not check_database_update_needed():
-                return True
-            
-            # 显示3秒自动关闭的下载提示窗口
-            def show_auto_close_message():
-                message_window = tk.Toplevel()
-                message_window.title("数据同步")
-                message_window.geometry("400x150")
-                message_window.resizable(False, False)
-                message_window.configure(bg="#f0f0f0")
-                
-                # 窗口居中显示
-                message_window.update_idletasks()
-                width = message_window.winfo_width()
-                height = message_window.winfo_height()
-                x = (message_window.winfo_screenwidth() // 2) - (width // 2)
-                y = (message_window.winfo_screenheight() // 2) - (height // 2)
-                message_window.geometry('{}x{}+{}+{}'.format(width, height, x, y))
-                
-                # 添加提示标签
-                if retry_count > 0:
-                    retry_text = f"(重试 {retry_count}/{max_retries-1})"
-                else:
-                    retry_text = ""
-                
-                ttk.Label(message_window, text=f"正在从服务器下载最新数据库... {retry_text}", 
-                          font=("SimHei", 12)).pack(pady=30)
-                
-                # 禁用关闭按钮
-                message_window.protocol("WM_DELETE_WINDOW", lambda: None)
-                
-                # 3秒后自动关闭窗口
-                countdown_seconds = 3
-                def update_countdown():
-                    nonlocal countdown_seconds
-                    countdown_seconds -= 1
-                    if countdown_seconds > 0:
-                        message_window.after(1000, update_countdown)
-                    else:
-                        message_window.destroy()
-                
-                # 开始倒计时
-                message_window.after(1000, update_countdown)
-                
-                # 显示窗口
-                message_window.wait_window()
-            
-            # 在主线程中显示自动关闭的消息窗口
-            root = tk.Tk()
-            root.withdraw()  # 隐藏主窗口
-            root.after(0, lambda: [show_auto_close_message(), root.destroy()])
-            root.mainloop()
-            
-            # 发送请求下载数据库
-            # 在下载新数据库前，不再删除老版数据库文件，保留历史版本
-            try:
-                # 确保download文件夹存在
-                download_folder = "download"
-                if not os.path.exists(download_folder):
-                    os.makedirs(download_folder)
-                    print("已创建download文件夹")
-            except Exception as e:
-                print(f"创建下载文件夹时发生错误: {str(e)}")
-                
-            # 设置请求超时和重试参数
-            timeout = 30  # 30秒超时
-            headers = {'User-Agent': f'RollCallApp/{CLIENT_VERSION}'}
-            download_url = f"{API_BASE_URL}/download/master_call_sign_library.db"
-            print(f"正在下载数据库: {download_url}")
-            response = requests.get(download_url, timeout=timeout, headers=headers)
-            
-            if response.status_code == 200:
-                # 保存下载的数据库文件
-                download_folder = "download"
-                if not os.path.exists(download_folder):
-                    os.makedirs(download_folder)
-                
-                # 为主数据库文件添加时间后缀
-                timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-                local_db_path = os.path.join(download_folder, f"master_call_sign_library_{timestamp}.db")
-                
-                # 保存新数据库
-                with open(local_db_path, "wb") as file:
-                    file.write(response.content)
-                
-                print(f"数据库下载成功，保存到: {local_db_path}")
-                
-                # 同步下载的数据库到本地数据库
-                sync_downloaded_database(local_db_path)
-                
-                # 保存服务器数据库版本信息
-                try:
-                    response = requests.get(f"{API_BASE_URL}/api/get_database_version", timeout=10)
-                    if response.status_code == 200:
-                        server_data = response.json()
-                        server_version = server_data.get('last_updated', '')
-                        if server_version:
-                            save_database_version(server_version)
-                except Exception as e:
-                    print(f"保存服务器数据库版本时发生错误: {str(e)}")
-                
-                # 清理旧的数据库文件，只保留最近两个
-                try:
-                    import re
-                    # 获取download文件夹中的所有主数据库文件
-                    db_files = []
-                    for file in os.listdir(download_folder):
-                        # 匹配主数据库文件格式 master_call_sign_library_YYYYMMDD_HHMMSS.db
-                        match = re.match(r'master_call_sign_library_(\d{8}_\d{6})\.db', file)
-                        if match:
-                            timestamp_str = match.group(1)
-                            file_path = os.path.join(download_folder, file)
-                            # 转换时间戳字符串为datetime对象用于排序
-                            file_time = datetime.strptime(timestamp_str, '%Y%m%d_%H%M%S')
-                            db_files.append((file_time, file_path))
-                    
-                    # 按时间戳降序排序（最新的在前）
-                    db_files.sort(reverse=True)
-                    
-                    # 保留最近两个，删除其余的
-                    max_keep = 2
-                    files_to_delete = db_files[max_keep:]
-                    for _, file_path in files_to_delete:
-                        try:
-                            os.remove(file_path)
-                            print(f"已删除旧数据库文件: {file_path}")
-                        except Exception as e:
-                            print(f"删除旧数据库文件时出错: {str(e)}")
-                except Exception as e:
-                    print(f"清理旧数据库文件时发生错误: {str(e)}")
-                
-                # 显示成功提示（在主线程中显示）
-                if 'app' in globals():
-                    app.root.after(0, lambda: messagebox.showinfo("数据同步", "数据库下载成功并已同步到本地！"))
-                else:
-                    # 如果应用实例不存在，使用备用方式
-                    root = tk.Tk()
-                    root.withdraw()
-                    messagebox.showinfo("数据同步", "数据库下载成功并已同步到本地！")
-                    root.destroy()
-                
-                return True
-            else:
-                # 记录错误信息
-                last_error = f"服务器返回错误状态码: {response.status_code}"
-                print(f"下载数据库失败 {last_error}")
-                
-                # 如果是404错误，提供API配置对话框
-                if response.status_code == 404:
-                    # 显示错误提示和配置选项
-                    root = tk.Tk()
-                    root.withdraw()
-                    result = messagebox.askyesno("数据同步失败", 
-                                               f"服务器返回404错误 (资源未找到)。\n\n" \
-                                               f"是否要配置API服务器地址？")
-                    root.destroy()
-                    
-                    if result:
-                        show_api_config_dialog()
-                        # 重新加载API URL
-                        API_BASE_URL = load_api_base_url()
-                        # 重置重试计数，重新开始尝试
-                        retry_count = -1  # 因为后面会+1，所以设为-1
-                
-        except requests.exceptions.RequestException as e:
-            last_error = f"网络请求错误: {str(e)}"
-            print(f"下载数据库失败 {last_error}")
-        except Exception as e:
-            last_error = f"发生未知错误: {str(e)}"
-            print(f"下载数据库失败 {last_error}")
-        
-        # 增加重试计数
-        retry_count += 1
-        
-        # 如果还有重试次数，等待一段时间后重试
-        if retry_count < max_retries:
-            wait_time = 2  # 等待2秒后重试
-            print(f"{wait_time}秒后重试...")
-            time.sleep(wait_time)
-        else:
-            # 所有重试都失败，不显示详细错误提示，仅返回失败状态
-            print(f"下载数据库失败（所有重试均失败）: {last_error}")
-            return False
-    
-    # 正常情况下不会到达这里，但为了代码完整性
-    return False
-        
 def sync_downloaded_database(master_db_path):
     """将下载的数据库中的call_sign_library表同步到本地数据库，先检查差异再同步"""
     try:
@@ -6841,7 +6227,7 @@ def sync_downloaded_database(master_db_path):
         master_cursor = master_conn.cursor()
         
         # 连接本地历史数据库
-        local_conn = sqlite3.connect(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'call_sign_history.db'))
+        local_conn = sqlite3.connect(os.path.join(APP_DIR, 'call_sign_history.db'))
         local_cursor = local_conn.cursor()
         
         # 确保本地数据库有call_sign_library表
@@ -6966,93 +6352,7 @@ def sync_downloaded_database(master_db_path):
     except Exception as e:
         print(f"同步数据库时发生错误: {str(e)}")
 
-def upload_database_changes():
-    """向服务器上传本地数据库变更"""
-    try:
-        # 检查本地数据库是否存在
-        local_db_path = "roll_call_database.db"
-        if not os.path.exists(local_db_path):
-            return False
-        
-        # 准备上传数据 - 先读取文件内容到内存
-        with open(local_db_path, 'rb') as f:
-            file_content = f.read()
-        
-        # 使用BytesIO包装文件内容，避免文件关闭问题
-        files = {'file': ('roll_call_database.db', io.BytesIO(file_content), 'application/octet-stream')}
-        data = {
-            'sync_time': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
-            'password': 'upload123'  # 这里需要从全局应用实例获取密码
-        }
-        
-        # 发送请求上传数据库
-        response = requests.post(f"{API_BASE_URL}/api/upload_database", files=files, data=data)
-        if response.status_code == 200:
-            result = response.json()
-            if result.get('success'):
-                return True
-            else:
-                print(f"上传数据库失败: {result.get('error', '未知错误')}")
-                return False
-        else:
-            print(f"上传数据库失败: 服务器返回错误状态码 {response.status_code}")
-            return False
-    except Exception as e:
-        print(f"上传数据库时发生错误: {str(e)}")
-        return False
-
-def sync_data_with_server():
-    """与服务器同步数据"""
-    try:
-        # 读取同步配置
-        config = read_sync_config()
-        if not config["sync_enabled"]:
-            print("数据同步功能已禁用")
-            return
-        
-        # 首先上传本地变更
-        upload_database_changes()
-        
-        # 然后下载最新数据
-        success = download_latest_database()
-        
-        # 如果下载失败，显示提示消息
-        if not success:
-            # 确保在主线程中显示消息
-            if 'app' in globals():
-                app.root.after(0, lambda: messagebox.showinfo("数据同步", "同步失败将使用本地库"))
-            else:
-                root = tk.Tk()
-                root.withdraw()
-                messagebox.showinfo("数据同步", "同步失败将使用本地库")
-                root.destroy()
-        
-        # 如果启用了自动同步，设置定时任务
-        if config["auto_sync"]:
-            # 等待指定间隔后再次同步
-            threading.Timer(config["sync_interval"], sync_data_with_server).start()
-    except Exception as e:
-        print(f"数据同步过程中发生错误: {str(e)}")
-        # 显示同步失败提示
-        try:
-            if 'app' in globals():
-                app.root.after(0, lambda: messagebox.showinfo("数据同步", "同步失败将使用本地库"))
-            else:
-                root = tk.Tk()
-                root.withdraw()
-                messagebox.showinfo("数据同步", "同步失败将使用本地库")
-                root.destroy()
-        except:
-            pass
-
-
-def main():
-    """程序入口点，用于打包后的exe文件"""
-    # 检查命令行参数
-    if len(sys.argv) > 1 and "--check-resources" in sys.argv:
-        check_resources()
-        return
-    
+if __name__ == "__main__":
     # 先创建主窗口但隐藏
     root = tk.Tk()
     root.withdraw()  # 隐藏主窗口
@@ -7066,77 +6366,7 @@ def main():
         root.destroy()
         exit()
     
-    # 启动数据同步线程
-    sync_thread = threading.Thread(target=sync_data_with_server)
-    sync_thread.daemon = True
-    sync_thread.start()
-    
     # 用户同意，显示主窗口并启动程序
     root.deiconify()  # 显示主窗口
     root.mainloop()
-
-def check_resources():
-    """检查所有必需的资源是否存在"""
-    import os
-    print("检查程序资源...")
-    
-    # 获取程序目录
-    if hasattr(sys, 'frozen'):
-        # 如果是打包后的exe
-        program_dir = os.path.dirname(sys.executable)
-    else:
-        # 如果是源码运行
-        program_dir = os.path.dirname(os.path.abspath(__file__))
-    
-    print(f"程序目录: {program_dir}")
-    
-    # 检查tools目录
-    tools_path = os.path.join(program_dir, 'tools')
-    if os.path.exists(tools_path):
-        print(f"✅ tools目录存在: {tools_path}")
-        tools_files = os.listdir(tools_path)
-        print(f"包含文件: {tools_files}")
-    else:
-        print(f"❌ tools目录不存在: {tools_path}")
-    
-    # 检查配置文件
-    config_path = os.path.join(program_dir, 'app_config.ini')
-    if os.path.exists(config_path):
-        print(f"✅ 配置文件存在: {config_path}")
-        with open(config_path, 'r', encoding='utf-8') as f:
-            config_content = f.read()
-            if "Shortcuts" in config_content:
-                print("✅ 快捷键配置已包含")
-                # 提取并显示快捷键配置
-                import configparser
-                config = configparser.ConfigParser()
-                config.read(config_path, encoding='utf-8')
-                if "Shortcuts" in config:
-                    print("快捷键配置:")
-                    for key, value in config["Shortcuts"].items():
-                        print(f"  {key}: {value}")
-            else:
-                print("❌ 快捷键配置缺失")
-    else:
-        print(f"❌ 配置文件不存在: {config_path}")
-    
-    # 检查数据文件
-    data_path = os.path.join(program_dir, 'city_data.pkl')
-    if os.path.exists(data_path):
-        print(f"✅ 城市数据文件存在: {data_path}")
-    else:
-        print(f"❌ 城市数据文件不存在: {data_path}")
-    
-    # 检查数据库文件
-    db_files = ['call_sign_history.db', 'master_call_sign_library.db']
-    for db_file in db_files:
-        db_path = os.path.join(program_dir, db_file)
-        if os.path.exists(db_path):
-            print(f"✅ 数据库文件存在: {db_path}")
-        else:
-            print(f"❌ 数据库文件不存在: {db_path}")
-    
-    print("资源检查完成")
-
-if __name__ == "__main__":
-    main()
+    # ...

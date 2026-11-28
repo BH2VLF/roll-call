@@ -11,8 +11,14 @@ requests>=2.25.0
 # 报表生成
 reportlab>=3.5.0
 
+# 图片/JPEG导出
+Pillow>=8.0.0
+
 # Word文档处理
 python-docx>=0.8.10
+
+# 抓取盒子(pi-star)页面解析
+beautifulsoup4>=4.9.0
 
 # 数据可视化
 matplotlib>=3.4.0
