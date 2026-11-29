@@ -233,7 +233,7 @@ class RollCallApp:
         station_frame.pack(fill=tk.X, pady=5)
         
         # 台网点名输入
-        ttk.Label(station_frame, text="台网点名:").grid(row=0, column=0, padx=5, pady=5, sticky=tk.W)
+        ttk.Label(station_frame, text="台网场次:").grid(row=0, column=0, padx=5, pady=5, sticky=tk.W)
         self.station_name_var = tk.StringVar()
         self.station_name_entry = ttk.Entry(station_frame, textvariable=self.station_name_var, width=22)
         self.station_name_entry.grid(row=0, column=1, padx=5, pady=5, sticky=tk.W)
@@ -343,7 +343,7 @@ class RollCallApp:
         network_type = self.network_type_var.get()  # 获取台网类型
         
         if not station_name:
-            messagebox.showwarning("警告", "请输入台网点名")
+            messagebox.showwarning("警告", "请输入台网场次")
             return
         
         if not operator_call_sign:
@@ -438,7 +438,7 @@ class RollCallApp:
         
         # 合并提示信息，包含台网类型
         password_status = "已设置" if self.master_password_var.get().strip() else "未设置"
-        messagebox.showinfo("确认成功", f"{db_status}台网点名: {station_name}\n主控呼号: {operator_call_sign}\n台网类型: {network_type}\n主控密码: {password_status}\n已确认")
+        messagebox.showinfo("确认成功", f"{db_status}台网场次: {station_name}\n主控呼号: {operator_call_sign}\n台网类型: {network_type}\n主控密码: {password_status}\n已确认")
         
         # 跳转到呼号输入
         if hasattr(self, 'call_sign_entry'):
@@ -4426,7 +4426,7 @@ class RollCallApp:
         # 获取台网点名，确保不为空
         station_name = self.station_name_var.get().strip()
         if not station_name:
-            messagebox.showwarning("提示", "请先输入台网点名")
+            messagebox.showwarning("提示", "请先输入台网场次")
             self.station_name_entry.focus()
             return
             

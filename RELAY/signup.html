@@ -317,10 +317,6 @@
                 const count = s.entries.length;
                 const cap = s.capacity ? ' / ' + s.capacity : '';
                 const statusText = s.status === 'open' ? '报名中' : '已关闭';
-                const entriesHtml = count
-                    ? s.entries.map((e) => escapeHtml(e.call_sign) +
-                        '（' + escapeHtml(e.qth) + '，' + escapeHtml(e.equipment) + '）').join('<br>')
-                    : '<span class="empty">暂无人报名</span>';
                 return '<div class="session-card ' + (s.status === 'open' ? '' : 'closed') + '">' +
                     '<h3>' + escapeHtml(s.title) +
                     '<span class="badge ' + s.status + '">' + statusText + '</span></h3>' +
@@ -329,7 +325,6 @@
                     (s.created_by ? '<br>主控：' + escapeHtml(s.created_by) : '') +
                     (s.note ? '<br>说明：' + escapeHtml(s.note) : '') +
                     '</div>' +
-                    '<div class="entries">' + entriesHtml + '</div>' +
                     '</div>';
             }).join('');
         }
