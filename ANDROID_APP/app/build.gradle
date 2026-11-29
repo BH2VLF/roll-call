@@ -1,0 +1,33 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'com.bh2vlf.rollcall'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId "com.bh2vlf.rollcall"
+        minSdk 21
+        targetSdk 35
+        versionCode 1
+        versionName "0.01"
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    applicationVariants.all { variant ->
+        variant.outputs.all { output ->
+            output.outputFileName = "rollcall_${variant.versionName}.apk"
+        }
+    }
+}

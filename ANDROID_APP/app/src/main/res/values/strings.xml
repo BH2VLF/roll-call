@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">点名客户端</string>
+    <string name="splash_title">roll_call 台网点名系统</string>
+    <string name="splash_copyright">BH2VLF版权开发</string>
+    <string name="enter_system">进入系统</string>
+    <string name="splash_bg_desc">台网点名系统背景</string>
+</resources>

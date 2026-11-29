@@ -83,12 +83,21 @@ def load_api_base_url():
 API_BASE_URL = load_api_base_url()
 
 # 客户端版本号
-CLIENT_VERSION = "2.1"
+CLIENT_VERSION = "2.3"
 
 class RollCallApp:
     def __init__(self, root):
         self.root = root
         self.root.title(f"业余无线电台网点名软件 v{CLIENT_VERSION}")
+        # 窗口/任务栏图标使用 001.ico
+        for _icon_dir in (APP_DIR, getattr(sys, '_MEIPASS', APP_DIR)):
+            _icon_path = os.path.join(_icon_dir, '001.ico')
+            if os.path.exists(_icon_path):
+                try:
+                    self.root.iconbitmap(_icon_path)
+                except Exception:
+                    pass
+                break
         self.root.geometry("1200x600")
         self.root.minsize(1024, 768)
         
@@ -136,6 +145,8 @@ class RollCallApp:
         self.mobile_last_id = 0
         self.mobile_polling = False
         self.mobile_poll_interval = 15000  # 毫秒
+        # 报名场次（中继）：确认台网后创建，手机端 /signup 可见并可报名
+        self.signup_session_id = 0
         self.start_rank = 1  # 自定义起始名次
         self.current_rank = self.start_rank
         self.qth_pinyin_converting = False  # 防止转换循环的标志
@@ -224,33 +235,39 @@ class RollCallApp:
         # 台网点名输入
         ttk.Label(station_frame, text="台网点名:").grid(row=0, column=0, padx=5, pady=5, sticky=tk.W)
         self.station_name_var = tk.StringVar()
-        self.station_name_entry = ttk.Entry(station_frame, textvariable=self.station_name_var, width=30)
+        self.station_name_entry = ttk.Entry(station_frame, textvariable=self.station_name_var, width=22)
         self.station_name_entry.grid(row=0, column=1, padx=5, pady=5, sticky=tk.W)
         
         # 主控呼号输入
         ttk.Label(station_frame, text="主控呼号:").grid(row=0, column=2, padx=5, pady=5, sticky=tk.W)
         self.operator_call_sign_var = tk.StringVar()
-        self.operator_call_sign_entry = ttk.Entry(station_frame, textvariable=self.operator_call_sign_var, width=15)
+        self.operator_call_sign_entry = ttk.Entry(station_frame, textvariable=self.operator_call_sign_var, width=12)
         self.operator_call_sign_entry.grid(row=0, column=3, padx=5, pady=5, sticky=tk.W)
         
         # 绑定主控呼号输入事件，实现实时大写转换
         self.operator_call_sign_var.trace_add("write", self.on_operator_call_sign_change)
-        
+
+        # 主控密码：手机端结束点名时校验，防止非主控人员误操作（接在主控呼号后面）
+        ttk.Label(station_frame, text="主控密码:").grid(row=0, column=4, padx=5, pady=5, sticky=tk.W)
+        self.master_password_var = tk.StringVar(value=self._load_master_password())
+        self.master_password_entry = ttk.Entry(station_frame, textvariable=self.master_password_var, width=10, show="*")
+        self.master_password_entry.grid(row=0, column=5, padx=5, pady=5, sticky=tk.W)
+
+        # 设置起始名次按钮（放在主控密码后面）
+        self.set_start_rank_button = ttk.Button(station_frame, text="设置起始名次", command=self.set_start_rank, width=12)
+        self.set_start_rank_button.grid(row=0, column=6, padx=5, pady=5, sticky=tk.W)
+
         # 台网类型单选按钮
         self.network_type_var = tk.StringVar(value="模拟台网")  # 默认选择模拟台网
         digital_radio_button = ttk.Radiobutton(station_frame, text="数字台网", variable=self.network_type_var, value="数字台网")
-        digital_radio_button.grid(row=0, column=4, padx=5, pady=5, sticky=tk.W)
+        digital_radio_button.grid(row=0, column=7, padx=5, pady=5, sticky=tk.W)
         
         analog_radio_button = ttk.Radiobutton(station_frame, text="模拟台网", variable=self.network_type_var, value="模拟台网")
-        analog_radio_button.grid(row=0, column=5, padx=5, pady=5, sticky=tk.W)
+        analog_radio_button.grid(row=0, column=8, padx=5, pady=5, sticky=tk.W)
         
         # 确认按钮
-        self.confirm_button = ttk.Button(station_frame, text="确认", command=self.on_confirm, width=10)
-        self.confirm_button.grid(row=0, column=6, padx=5, pady=5, sticky=tk.W)
-        
-        # 设置起始名次按钮
-        self.set_start_rank_button = ttk.Button(station_frame, text="设置起始名次", command=self.set_start_rank, width=12)
-        self.set_start_rank_button.grid(row=0, column=7, padx=5, pady=5, sticky=tk.W)
+        self.confirm_button = ttk.Button(station_frame, text="确认", command=self.on_confirm, width=8)
+        self.confirm_button.grid(row=0, column=9, padx=5, pady=5, sticky=tk.W)
         
         # 设置焦点到台网点名输入框
         self.station_name_entry.focus()
@@ -332,6 +349,9 @@ class RollCallApp:
         if not operator_call_sign:
             messagebox.showwarning("警告", "请输入主控呼号")
             return
+
+        # 保存主控密码，供手机端结束点名时校验
+        self._save_master_password(self.master_password_var.get().strip())
         
         # 创建一个以主控呼号为名字的数据库，并生成call_sign_library表
         db_status = ""
@@ -405,12 +425,20 @@ class RollCallApp:
 
         # 手机点名：在中继开启当前点名批次
         self.start_mobile_session(operator_call_sign, station_name)
+
+        # 报名场次：在中继创建本场台网，手机端可在 /signup 选择并报名
+        self.start_signup_session(operator_call_sign, station_name, network_type)
         
         # 更新主控行
         self.update_master_row()
         
+        # 主控呼号自动填入输入信息的呼号栏
+        if hasattr(self, 'call_sign_var'):
+            self.call_sign_var.set(operator_call_sign)
+        
         # 合并提示信息，包含台网类型
-        messagebox.showinfo("确认成功", f"{db_status}台网点名: {station_name}\n主控呼号: {operator_call_sign}\n台网类型: {network_type}\n已确认")
+        password_status = "已设置" if self.master_password_var.get().strip() else "未设置"
+        messagebox.showinfo("确认成功", f"{db_status}台网点名: {station_name}\n主控呼号: {operator_call_sign}\n台网类型: {network_type}\n主控密码: {password_status}\n已确认")
         
         # 跳转到呼号输入
         if hasattr(self, 'call_sign_entry'):
@@ -942,11 +970,11 @@ class RollCallApp:
     def update_master_row(self):
         """更新主控行"""
         # 先检查现有的主控行内容
-        existing_master_call_sign = ""
+        existing_master_values = None
         for child in self.tree.get_children():
             item = self.tree.item(child)
             if item['values'][0] == "主控":
-                existing_master_call_sign = item['values'][1] if len(item['values']) > 1 else ""
+                existing_master_values = item['values']
                 break
         
         # 先删除现有的主控行
@@ -956,9 +984,10 @@ class RollCallApp:
                 self.tree.delete(child)
                 break
         
-        # 重新插入主控行，保留现有的呼号内容
-        if existing_master_call_sign and existing_master_call_sign.strip():
-            master_values = ("主控", existing_master_call_sign, "", "", "", "", "", "")
+        # 重新插入主控行，完整保留已有的 QTH、设备、功率、天馈和接入方式
+        if existing_master_values and len(existing_master_values) > 1 and \
+                str(existing_master_values[1]).strip():
+            master_values = existing_master_values
         else:
             # 重新插入空的主控行，不自动填充台网信息中的主控呼号
             master_values = ("主控", "", "", "", "", "", "", datetime.now().strftime("%H:%M"))
@@ -981,10 +1010,6 @@ class RollCallApp:
         button_frame = ttk.Frame(self.main_frame, padding="10")
         button_frame.pack(fill=tk.X, pady=5)
         
-        # 添加按钮
-        self.add_button = ttk.Button(button_frame, text="添加记录", command=self.add_record)
-        self.add_button.pack(side=tk.LEFT, padx=5)
-        
         # 删除选中按钮
         self.delete_button = ttk.Button(button_frame, text="删除选中", command=self.delete_selected)
         self.delete_button.pack(side=tk.LEFT, padx=5)
@@ -1004,6 +1029,10 @@ class RollCallApp:
         # 清空历史按钮
         self.clear_history_button = ttk.Button(button_frame, text="清空历史", command=self.clear_history)
         self.clear_history_button.pack(side=tk.LEFT, padx=5)
+
+        # 刷新手机点名记录按钮
+        self.refresh_mobile_button = ttk.Button(button_frame, text="刷新手机记录", command=self.refresh_mobile_records)
+        self.refresh_mobile_button.pack(side=tk.LEFT, padx=5)
         
         # 修改管理员密码按钮 - 默认隐藏，通过点击6次版权信息显示
         self.change_password_button = ttk.Button(button_frame, text="修改管理员密码", command=self.change_admin_password)
@@ -5471,6 +5500,32 @@ class RollCallApp:
         
     
     # ========== P2P 同步 ==========
+    def _load_master_password(self):
+        """读取配置中的主控密码"""
+        try:
+            path = os.path.join(APP_DIR, "app_config.ini")
+            cfg = configparser.ConfigParser()
+            if os.path.exists(path):
+                cfg.read(path, encoding="utf-8")
+            return cfg.get("Signup", "master_password", fallback="")
+        except Exception:
+            return ""
+
+    def _save_master_password(self, value):
+        """保存主控密码到 app_config.ini"""
+        try:
+            path = os.path.join(APP_DIR, "app_config.ini")
+            cfg = configparser.ConfigParser()
+            if os.path.exists(path):
+                cfg.read(path, encoding="utf-8")
+            if "Signup" not in cfg:
+                cfg["Signup"] = {}
+            cfg["Signup"]["master_password"] = value or ""
+            with open(path, "w", encoding="utf-8") as f:
+                cfg.write(f)
+        except Exception as exc:
+            print(f"保存主控密码失败: {exc}")
+
     def get_p2p_config_path(self):
         """P2P 配置文件路径（优先 exe 同目录，但必须包含 [P2P] 配置）"""
         path = os.path.join(APP_DIR, "app_config.ini")
@@ -5588,7 +5643,8 @@ class RollCallApp:
             return
         try:
             data = self._mobile_api("POST", "/api/mobile/batch",
-                                    payload={"operator": operator, "name": station})
+                                    payload={"operator": operator, "name": station,
+                                             "next_rank": self.current_rank})
         except Exception as exc:
             print(f"手机点名批次创建失败: {exc}")
             return
@@ -5615,6 +5671,51 @@ class RollCallApp:
             self.mobile_polling = True
             self.root.after(self.mobile_poll_interval, self._poll_mobile_records)
         print(f"手机点名已开启: 批次 {batch_id}")
+
+    def start_signup_session(self, operator, station, network_type):
+        """台网确认后，在中继创建报名场次，手机端 /signup 可见并报名"""
+        operator = (operator or "").strip()
+        station = (station or "").strip()
+        if not station:
+            return
+        relay_url, token = self._mobile_p2p_settings()
+        if not relay_url:
+            return
+        try:
+            # 重新确认台网时，先关闭上一场，避免手机端出现多个开放场次
+            if self.signup_session_id:
+                self._close_signup_session(self.signup_session_id)
+                self.signup_session_id = 0
+            data = self._mobile_api("POST", "/api/signup/sessions", payload={
+                "title": station,
+                "created_by": operator,
+                "note": network_type or "",
+                "password": self.master_password_var.get().strip(),
+                "token": token,
+            })
+        except Exception as exc:
+            print(f"创建报名场次失败: {exc}")
+            return
+        try:
+            self.signup_session_id = int(data.get("session_id") or 0)
+        except (TypeError, ValueError):
+            self.signup_session_id = 0
+        print(f"报名场次已创建: {station} (id={self.signup_session_id})")
+
+    def _close_signup_session(self, session_id):
+        """关闭指定场次（失败忽略，避免影响退出流程）"""
+        try:
+            _, token = self._mobile_p2p_settings()
+            self._mobile_api("POST", "/api/signup/sessions/close", payload={
+                "session_id": session_id, "token": token})
+        except Exception as exc:
+            print(f"关闭报名场次失败: {exc}")
+
+    def close_signup_session(self):
+        """结束点名时关闭当前场次"""
+        if self.signup_session_id:
+            self._close_signup_session(self.signup_session_id)
+            self.signup_session_id = 0
 
     def _poll_mobile_records(self):
         """定时从中继拉取手机提交的点名记录"""
@@ -5647,7 +5748,10 @@ class RollCallApp:
             created = int(r.get("created_at") or time.time())
             full_time = datetime.fromtimestamp(created).strftime("%Y-%m-%d %H:%M:%S")
             display_time = datetime.fromtimestamp(created).strftime("%H:%M")
-            rank = self.current_rank
+            try:
+                rank = int(r.get("ranking"))
+            except (TypeError, ValueError):
+                rank = self.current_rank
             qth = r.get("qth") or ""
             equipment = r.get("equipment") or ""
             power = r.get("power") or ""
@@ -5655,7 +5759,8 @@ class RollCallApp:
             access_method = r.get("access_method") or ""
             self.records.append((rank, call_sign, qth, equipment, power, access_method,
                                  antenna, display_time, full_time, operator, station))
-            self.tree.insert("", "end", values=(rank, call_sign, qth, equipment,
+            # 名次倒序：最新同步的记录插入到主控行之后，显示在最上面
+            self.tree.insert("", 1, values=(rank, call_sign, qth, equipment,
                                                power, antenna, access_method,
                                                display_time), tags=('time_tag',))
             self.cursor.execute('''
@@ -5663,7 +5768,7 @@ class RollCallApp:
                 (rank, call_sign, qth, equipment, power, antenna, access_method, confirm_time)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             ''', (rank, call_sign, qth, equipment, power, antenna, access_method, full_time))
-            self.current_rank += 1
+            self.current_rank = max(self.current_rank, rank + 1)
             applied += 1
         self.conn.commit()
         if last_id != self.mobile_last_id:
@@ -5672,6 +5777,47 @@ class RollCallApp:
         if applied:
             print(f"已合并 {applied} 条手机点名记录")
             self.root.update_idletasks()
+        return applied
+
+    def refresh_mobile_records(self):
+        """手动刷新：从中继拉取手机端记录并合并到电脑端"""
+        operator = self.operator_call_sign_var.get().strip()
+        try:
+            # 先探测当前批次，避免使用已过期的批次号
+            probe = self._mobile_api("GET", "/api/mobile/records",
+                                     params={"since": 0, "limit": 1})
+            batch_id = probe.get("batch_id") or ""
+        except Exception as exc:
+            messagebox.showerror("手机点名", f"拉取手机记录失败：{exc}")
+            return
+        if not batch_id:
+            messagebox.showinfo("手机点名", "中继上暂无手机点名记录。")
+            return
+        if batch_id != self.mobile_batch_id:
+            self.mobile_batch_id = batch_id
+            try:
+                conn = self._mobile_session_conn(operator)
+                row = conn.execute("SELECT last_id FROM mobile_session WHERE batch_id = ?",
+                                   (batch_id,)).fetchone()
+                self.mobile_last_id = int(row[0]) if row else 0
+                conn.close()
+            except sqlite3.Error:
+                self.mobile_last_id = 0
+        try:
+            data = self._mobile_api("GET", "/api/mobile/records",
+                                    params={"batch_id": batch_id,
+                                            "since": self.mobile_last_id,
+                                            "limit": 1000})
+        except Exception as exc:
+            messagebox.showerror("手机点名", f"拉取手机记录失败：{exc}")
+            return
+        rows = data.get("records") or []
+        applied = self._apply_mobile_records(rows)
+        self.root.update_idletasks()
+        if applied:
+            messagebox.showinfo("手机点名", f"已更新 {applied} 条手机记录。")
+        else:
+            messagebox.showinfo("手机点名", "暂无新的手机点名记录。")
 
     def _save_mobile_cursor(self):
         operator = self.operator_call_sign_var.get().strip()
@@ -6048,6 +6194,8 @@ class RollCallApp:
         if result:  # 用户确认已生成表单
             # 关闭手机点名批次，停止手机提交
             self.close_mobile_session()
+            # 关闭报名场次，手机端不再显示
+            self.close_signup_session()
             # 创建倒计时上传窗口
             self.show_exit_countdown()
         # 如果用户点击"否"，则不执行任何操作，返回程序

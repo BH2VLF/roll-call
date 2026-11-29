@@ -3,12 +3,13 @@
 # 分析阶段
 a = Analysis(
     ['roll_call_app.py'],
-    pathex=['D:\编程\源码包\点名软件'],
+    pathex=['D:\\soft\\点名软件'],
     binaries=[],
     datas=[
         ('app_config.ini', '.'),
         ('city_data.pkl', '.'),
         ('CRAC.ico', '.'),
+        ('001.ico', '.'),
         ('tools', 'tools'),
     ],
     hiddenimports=[
@@ -30,9 +31,6 @@ a = Analysis(
         'PIL.Image',
         'PIL.ImageDraw',
         'PIL.ImageFont',
-        'matplotlib',
-        'numpy',
-        'pandas',
         'pickle',
         'configparser',
         'threading',
@@ -71,7 +69,7 @@ exe = EXE(
     a.binaries,
     a.datas,
     [],
-    name='点名软件_完整版',
+    name='点名软件_v2.3',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
@@ -84,6 +82,6 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon=['CRAC.ico'],
-    version='version_info.txt' if Path('version_info.txt').exists() else None,
+    icon=['001.ico'],
+    version=None,
 )

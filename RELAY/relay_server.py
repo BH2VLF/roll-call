@@ -48,7 +48,7 @@ APP_CONNECT_LOG_INTERVAL = 1800      # 点名软件“主控接入”日志最�
 APP_CONNECT_LOG_TS = {}              # (主控呼号, 来源IP) -> 最近记录时间
 APP_CONNECT_LOG_LOCK = threading.Lock()
 
-RELAY_VERSION = "1.1"                # 中继服务版本号
+RELAY_VERSION = "1.4"                # 中继服务版本号
 
 # 手机点名：页面文件名与允许查询的字段（防止 SQL 注入）
 MOBILE_PAGE = "mobile_roll_call.html"
@@ -202,6 +202,20 @@ def init_db():
         cols = [r[1] for r in conn.execute("PRAGMA table_info(mobile_records)")]
         if "current_time" in cols and "roll_time" not in cols:
             conn.execute("ALTER TABLE mobile_records RENAME COLUMN current_time TO roll_time")
+        # next_rank：手机点名由中继按电脑端的起始名次连续编号
+        cols = [r[1] for r in conn.execute("PRAGMA table_info(mobile_batches)")]
+        if "next_rank" not in cols:
+            conn.execute("ALTER TABLE mobile_batches ADD COLUMN next_rank INTEGER")
+            conn.execute(
+                "UPDATE mobile_batches SET next_rank = 1 + "
+                "(SELECT COUNT(*) FROM mobile_records "
+                "WHERE mobile_records.batch_id = mobile_batches.batch_id) "
+                "WHERE next_rank IS NULL")
+        # master_password：手机端结束点名时需要校验的主控密码
+        cols = [r[1] for r in conn.execute("PRAGMA table_info(signup_sessions)")]
+        if "master_password" not in cols:
+            conn.execute(
+                "ALTER TABLE signup_sessions ADD COLUMN master_password TEXT DEFAULT ''")
         # 首次升级：已有主控库数据时把版本置 1，触发客户端下次登录整库拉取
         if conn.execute("SELECT COUNT(*) FROM master_call_signs").fetchone()[0] \
                 and _library_version(conn) == 0:
@@ -461,6 +475,10 @@ class RelayHandler(BaseHTTPRequestHandler):
             self._api_signup_lookup(query)
             return
 
+        if path == "/api/mobile/rank":
+            self._api_mobile_rank()
+            return
+
         if not self._authorized():
             self._json(401, {"error": "unauthorized"})
             return
@@ -587,7 +605,12 @@ class RelayHandler(BaseHTTPRequestHandler):
 
         # 手机端点“结束点名并返回首页”：关闭批次并清理已结束批次的历史记录
         if path == "/api/mobile_roll_call/delete_tables":
-            self._api_mobile_delete_tables()
+            try:
+                body = self._body()
+            except Exception as exc:
+                self._json(400, {"error": "bad json: %s" % exc})
+                return
+            self._api_mobile_delete_tables(body)
             return
 
         # 场次报名：HAM 报名（公开）、主控申请/关闭场次（页面内校验口令）
@@ -768,8 +791,10 @@ class RelayHandler(BaseHTTPRequestHandler):
         conn = _connect()
         try:
             sessions = conn.execute(
-                "SELECT id, title, start_at, note, capacity, status, created_by, created_at "
-                "FROM signup_sessions ORDER BY status = 'closed', start_at, id").fetchall()
+                "SELECT id, title, start_at, note, capacity, status, created_by, "
+                "created_at, master_password "
+                "FROM signup_sessions WHERE status = 'open' "
+                "ORDER BY start_at, id").fetchall()
             entries = conn.execute(
                 "SELECT session_id, call_sign, qth, equipment, created_at "
                 "FROM signup_entries ORDER BY id").fetchall()
@@ -784,6 +809,8 @@ class RelayHandler(BaseHTTPRequestHandler):
         data = []
         for s in sessions:
             item = dict(s)
+            # 只返回是否需要密码，不泄露密码内容
+            item["require_password"] = bool(item.pop("master_password", ""))
             item["entries"] = grouped.get(s["id"], [])
             data.append(item)
         self._json(200, {"status": "success", "server_time": int(time.time()),
@@ -793,6 +820,7 @@ class RelayHandler(BaseHTTPRequestHandler):
         title = str(body.get("title") or "").strip()
         note = str(body.get("note") or "").strip()
         created_by = str(body.get("created_by") or "").strip().upper()
+        password = str(body.get("password") or "").strip()
         start_raw = body.get("start_at")
         try:
             capacity = max(0, int(body.get("capacity") or 0))
@@ -823,10 +851,16 @@ class RelayHandler(BaseHTTPRequestHandler):
         with DB_LOCK:
             conn = _connect()
             try:
+                # 同一主控只保留一个开放场次：新场次创建时自动关闭旧场次
+                if created_by:
+                    conn.execute(
+                        "UPDATE signup_sessions SET status = 'closed' "
+                        "WHERE status = 'open' AND created_by = ?", (created_by,))
                 cursor = conn.execute(
                     "INSERT INTO signup_sessions(title, start_at, note, capacity, status, "
-                    "created_by, created_at) VALUES (?, ?, ?, ?, 'open', ?, ?)",
-                    (title, start_at, note, capacity, created_by, now))
+                    "created_by, master_password, created_at) "
+                    "VALUES (?, ?, ?, ?, 'open', ?, ?, ?)",
+                    (title, start_at, note, capacity, created_by, password, now))
                 conn.commit()
                 session_id = cursor.lastrowid
             finally:
@@ -1070,6 +1104,7 @@ class RelayHandler(BaseHTTPRequestHandler):
         power = str(body.get("power") or "").strip()
         antenna = str(body.get("antenna") or "").strip()
         access_method = str(body.get("access_method") or "").strip()
+        password = str(body.get("password") or "").strip()
         remarks = str(body.get("remarks") or "").strip()
 
         if not call_sign:
@@ -1090,6 +1125,14 @@ class RelayHandler(BaseHTTPRequestHandler):
         with DB_LOCK:
             conn = _connect()
             try:
+                # 当前开放场次设置了主控密码时，点名必须提供正确密码
+                required = conn.execute(
+                    "SELECT master_password FROM signup_sessions WHERE status = 'open' "
+                    "AND master_password IS NOT NULL AND master_password != ''").fetchall()
+                if required and password not in {r["master_password"] for r in required}:
+                    self._json(403, {"status": "error",
+                                     "message": "主控密码错误，无法点名"})
+                    return
                 requested = str(body.get("batch_id") or "").strip()
                 batch = None
                 if requested:
@@ -1113,14 +1156,28 @@ class RelayHandler(BaseHTTPRequestHandler):
                     started = True
                 if not batch:
                     self._json(403, {"status": "error",
-                                     "message": "当前没有进行中的点名，请主控签到（名次填 0）后开始点名"})
+                                     "message": "当前没有进行中的点名，请先在电脑端确认台网开启点名"})
                     return
+                # 名次由中继统一分配：电脑端开批次时传入起始名次，之后依次递增
+                if is_host:
+                    assigned_rank = "0"
+                else:
+                    rank_row = conn.execute(
+                        "SELECT next_rank FROM mobile_batches WHERE batch_id = ?",
+                        (batch,)).fetchone()
+                    assigned_rank = rank_row["next_rank"] if rank_row else None
+                    if not assigned_rank:
+                        assigned_rank = 1 + int(conn.execute(
+                            "SELECT COUNT(*) FROM mobile_records WHERE batch_id = ?",
+                            (batch,)).fetchone()[0])
+                    conn.execute("UPDATE mobile_batches SET next_rank = ? WHERE batch_id = ?",
+                                 (int(assigned_rank) + 1, batch))
                 cursor = conn.execute(
                     "INSERT INTO mobile_records(batch_id, ranking, roll_time, call_sign, qth, "
                     "equipment, power, antenna, access_method, remarks, ip_address, created_at) "
                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (batch, ranking, current_time, call_sign, qth, equipment, power, antenna,
-                     access_method, remarks, self.client_address[0], now))
+                    (batch, str(assigned_rank), current_time, call_sign, qth, equipment, power,
+                     antenna, access_method, remarks, self.client_address[0], now))
                 # 点名数据同步写入中继主控呼号库，主控点名软件同步后即为最新信息
                 conn.execute(
                     "INSERT INTO master_call_signs(call_sign, qth, equipment, power, antenna, "
@@ -1150,8 +1207,8 @@ class RelayHandler(BaseHTTPRequestHandler):
             message = "主控签到成功！"
         else:
             message = "点名成功！"
-        log("手机点名: 呼号=%s 名次=%s 设备=%s 批次=%s（已写入中继呼号库）"
-            % (call_sign, ranking, equipment, batch_id))
+        log("手机点名: 呼号=%s 设备=%s 批次=%s（已写入中继呼号库）"
+            % (call_sign, equipment, batch_id))
         self._json(200, {
             "status": "success",
             "message": message,
@@ -1160,7 +1217,7 @@ class RelayHandler(BaseHTTPRequestHandler):
                 "batch_id": batch_id,
                 "is_host": is_host,
                 "started": started,
-                "ranking": ranking,
+                "ranking": str(assigned_rank),
                 "current_time": current_time,
                 "call_sign": call_sign,
                 "qth": qth,
@@ -1171,6 +1228,27 @@ class RelayHandler(BaseHTTPRequestHandler):
                 "timestamp": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now)),
             },
         })
+
+    def _api_mobile_rank(self):
+        """手机端公开查询：当前开放批次的下一位名次"""
+        with DB_LOCK:
+            conn = _connect()
+            try:
+                row = conn.execute(
+                    "SELECT batch_id, next_rank FROM mobile_batches "
+                    "WHERE status = 'open' ORDER BY created_at DESC LIMIT 1").fetchone()
+                if not row:
+                    self._json(200, {"status": "none", "rank": 0})
+                    return
+                next_rank = row["next_rank"]
+                if not next_rank:
+                    next_rank = 1 + int(conn.execute(
+                        "SELECT COUNT(*) FROM mobile_records WHERE batch_id = ?",
+                        (row["batch_id"],)).fetchone()[0])
+                self._json(200, {"status": "ok", "batch_id": row["batch_id"],
+                                 "rank": int(next_rank)})
+            finally:
+                conn.close()
 
     def _api_mobile_records(self, query):
         batch_id = (query.get("batch_id") or [""])[0].strip()
@@ -1211,6 +1289,11 @@ class RelayHandler(BaseHTTPRequestHandler):
     def _api_mobile_batch_create(self, body):
         operator = str(body.get("operator") or "").strip().upper()
         name = str(body.get("name") or "").strip()
+        next_rank = body.get("next_rank")
+        try:
+            next_rank = int(next_rank) if next_rank not in (None, "") else None
+        except (TypeError, ValueError):
+            next_rank = None
         batch_id = ""
         reused = False
         with DB_LOCK:
@@ -1222,12 +1305,18 @@ class RelayHandler(BaseHTTPRequestHandler):
                 if row:
                     batch_id = row["batch_id"]
                     reused = True
+                    if next_rank is not None:
+                        conn.execute(
+                            "UPDATE mobile_batches SET next_rank = ? WHERE batch_id = ?",
+                            (next_rank, batch_id))
+                        conn.commit()
                 else:
                     batch_id = "%s_%d" % (operator or "batch", int(time.time()))
                     conn.execute(
-                        "INSERT INTO mobile_batches(batch_id, name, operator, created_at, status) "
-                        "VALUES (?, ?, ?, ?, 'open')",
-                        (batch_id, name or operator, operator, int(time.time())))
+                        "INSERT INTO mobile_batches(batch_id, name, operator, created_at, "
+                        "status, next_rank) VALUES (?, ?, ?, ?, 'open', ?)",
+                        (batch_id, name or operator, operator, int(time.time()),
+                         next_rank if next_rank is not None else 1))
                     conn.commit()
             finally:
                 conn.close()
@@ -1279,14 +1368,23 @@ class RelayHandler(BaseHTTPRequestHandler):
                             for r in rows],
         })
 
-    def _api_mobile_delete_tables(self):
-        """手机端结束点名：关闭批次，并清理已结束批次 2 分钟前的记录"""
+    def _api_mobile_delete_tables(self, body=None):
+        """手机端结束点名：校验主控密码后关闭批次，并清理已结束批次 2 分钟前的记录"""
+        password = str((body or {}).get("password") or "")
         closed = []
         purged = 0
         cutoff = int(time.time()) - 120
         with DB_LOCK:
             conn = _connect()
             try:
+                # 若当前开放场次设置了主控密码，必须提供正确密码才能结束
+                required = conn.execute(
+                    "SELECT master_password FROM signup_sessions WHERE status = 'open' "
+                    "AND master_password IS NOT NULL AND master_password != ''").fetchall()
+                if required and password not in {r["master_password"] for r in required}:
+                    self._json(403, {"status": "error", "success": False,
+                                     "message": "主控密码错误，无法结束点名"})
+                    return
                 now = int(time.time())
                 for row in conn.execute(
                         "SELECT batch_id FROM mobile_batches WHERE status = 'open'").fetchall():
@@ -1299,6 +1397,9 @@ class RelayHandler(BaseHTTPRequestHandler):
                     "(SELECT batch_id FROM mobile_batches WHERE status = 'closed')",
                     (cutoff,))
                 purged = max(0, cur.rowcount)
+                # 点名结束同时关闭报名场次，网页不再显示
+                conn.execute(
+                    "UPDATE signup_sessions SET status = 'closed' WHERE status = 'open'")
                 conn.commit()
             finally:
                 conn.close()
