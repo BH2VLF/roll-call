@@ -19,6 +19,7 @@ import re
 import pickle
 import configparser
 import threading
+from urllib.parse import quote
 import requests
 import hashlib
 import time
@@ -83,7 +84,139 @@ def load_api_base_url():
 API_BASE_URL = load_api_base_url()
 
 # 客户端版本号
-CLIENT_VERSION = "2.3"
+CLIENT_VERSION = "2.35"
+
+
+class HoverHelp:
+    """为当前及后续创建的控件提供统一的鼠标悬浮帮助"""
+
+    BUTTON_HELP = {
+        "确认": "确认当前输入或选择",
+        "设置起始名次": "设置本次点名的起始名次，并重新排列已有记录名次",
+        "修改": "将选中行退回输入栏修改，保留名次，回车后提交",
+        "生成表单": "将当前点名记录导出为表单文件",
+        "历史记录管理": "查看或删除已保存的呼号历史记录",
+        "历史点名查询": "按日期、呼号或台网查询历史点名记录",
+        "清空历史": "清空历史信息，此操作不可恢复，需要管理员密码",
+        "刷新手机记录": "立即从中继获取最新的手机点名记录",
+        "选择城市": "打开城市选择窗口，选择后自动填写QTH和省份",
+        "选择对讲机": "从设备库中选择对讲机品牌和型号",
+        "结束": "结束本次点名并关闭程序",
+        "删除选中": "删除当前选中的历史记录",
+        "关闭": "关闭当前窗口",
+        "取消": "取消当前操作",
+        "保存": "保存当前设置",
+        "确定": "确认并应用当前输入",
+        "同意": "同意使用协议并进入软件",
+    }
+
+    def __init__(self, root):
+        self.root = root
+        self.widget_help = {}
+        self.tip = None
+        self.after_id = None
+        self.current_widget = None
+        root.bind_all("<Enter>", self._on_enter, add="+")
+        root.bind_all("<Leave>", self._on_leave, add="+")
+        root.bind_all("<ButtonPress>", self._clear, add="+")
+        root.bind_all("<KeyPress>", self._clear, add="+")
+        root.bind_all("<MouseWheel>", self._clear, add="+")
+
+    def register(self, widget, text):
+        self.widget_help[widget] = text
+
+    def _on_enter(self, event):
+        self._clear()
+        self.current_widget = event.widget
+        x, y = event.x_root, event.y_root
+        self.after_id = self.root.after(450, lambda: self._show(event.widget, x, y))
+
+    def _on_leave(self, event):
+        if event.widget == self.current_widget:
+            self._clear()
+
+    def _clear(self, event=None):
+        self.current_widget = None
+        if self.after_id is not None:
+            self.root.after_cancel(self.after_id)
+            self.after_id = None
+        if self.tip is not None:
+            try:
+                self.tip.destroy()
+            except tk.TclError:
+                pass
+            self.tip = None
+
+    def _get_help_text(self, widget):
+        if widget in self.widget_help:
+            return self.widget_help[widget]
+
+        widget_class = widget.winfo_class()
+        try:
+            text = str(widget.cget("text")).strip()
+        except tk.TclError:
+            text = ""
+
+        if widget_class in ("TButton", "Button"):
+            return self.BUTTON_HELP.get(text, f"点击执行“{text}”操作" if text else "点击执行操作")
+        if widget_class in ("TRadiobutton", "Radiobutton"):
+            if text == "数字台网":
+                return "切换到数字台网，使用数字接入方式"
+            if text == "模拟台网":
+                return "切换到模拟台网，启用天馈参数输入"
+            return f"点击选择：{text}"
+        if widget_class in ("TCheckbutton", "Checkbutton"):
+            return f"点击切换：{text}"
+        if widget_class in ("TEntry", "Entry", "Spinbox", "TSpinbox"):
+            return "请输入对应内容"
+        if widget_class in ("TCombobox", "Combobox"):
+            return "点击展开下拉列表选择，或直接输入内容"
+        if widget_class == "Treeview":
+            return "单击选择记录，选中后可执行相应操作"
+        if widget_class == "Text":
+            return "查看或输入文本内容"
+        if widget_class == "Listbox":
+            return "单击选择列表项"
+        return ""
+
+    def _show(self, widget, x, y):
+        self.after_id = None
+        if widget != self.current_widget:
+            return
+        try:
+            if not widget.winfo_exists():
+                return
+            text = self._get_help_text(widget)
+        except tk.TclError:
+            return
+        if not text:
+            return
+
+        self.tip = tk.Toplevel(self.root)
+        self.tip.wm_overrideredirect(True)
+        self.tip.attributes("-topmost", True)
+        label = tk.Label(
+            self.tip,
+            text=text,
+            justify=tk.LEFT,
+            background="#FFF8DC",
+            foreground="#222222",
+            relief=tk.SOLID,
+            borderwidth=1,
+            padx=8,
+            pady=5,
+            font=("SimHei", 9),
+            wraplength=420,
+        )
+        label.pack()
+        x += 14
+        y += 18
+        self.tip.geometry(f"+{x}+{y}")
+        self.tip.update_idletasks()
+        x = max(0, min(x, self.root.winfo_screenwidth() - self.tip.winfo_width() - 8))
+        y = max(0, min(y, self.root.winfo_screenheight() - self.tip.winfo_height() - 8))
+        self.tip.geometry(f"+{x}+{y}")
+
 
 class RollCallApp:
     def __init__(self, root):
@@ -140,6 +273,9 @@ class RollCallApp:
         
         # 数据存储
         self.records = []
+        self.editing_item = None
+        self.editing_record_index = None
+        self.editing_original_record = None
         # 手机点名（中继）会话
         self.mobile_batch_id = ""
         self.mobile_last_id = 0
@@ -226,6 +362,37 @@ class RollCallApp:
         
         # 绑定点击事件
         self.copyright_label.bind("<Button-1>", self.on_copyright_click)
+
+        # 启用全局鼠标悬浮帮助
+        self.init_hover_help()
+
+        # 启动后延迟检查中继端是否发布了新版点名软件（静默，发现新版本才提示）
+        self.root.after(6000, lambda: self._check_relay_update(interactive=False))
+
+    def init_hover_help(self):
+        """注册主界面控件的悬浮帮助文本"""
+        self.hover_help = HoverHelp(self.root)
+        hints = {
+            self.station_name_entry: "输入本次台网场次名称，例如：周三晚点名",
+            self.operator_call_sign_entry: "输入主控呼号，自动转为大写；回车确认台网信息",
+            self.master_password_entry: "设置主控密码，用于手机端结束点名时校验",
+            self.confirm_button: "确认台网场次、主控呼号和台网类型，开始本次点名",
+            self.call_sign_entry: "输入电台呼号，自动转为大写；回车进入QTH",
+            self.province_entry: "根据QTH自动识别省份，无需手动填写",
+            self.qth_entry: "输入电台所在地，支持城市拼音或声母；回车进入设备",
+            self.equipment_entry: "输入设备型号，也可点击“选择对讲机”；回车进入功率",
+            self.power_entry: "输入发射功率，例如5W、20W；回车进入下一项",
+            self.antenna_entry: "模拟台网填写天线、馈线等参数；数字台网此项禁用",
+            self.access_method_entry: "输入接入方式编号或名称，回车提交当前记录",
+            self.access_method_label: "接入方式编号与名称对照，输入编号会自动转换",
+            self.tree: "显示本次点名记录；单击选中后点击“修改”，可编辑普通行或主控行",
+            self.history_tooltip: "显示输入时自动匹配的历史记录和地点信息",
+            self.copyright_label: "版权及开发：BH2VLF",
+            self.p2p_status_canvas: "显示P2P同步状态，点击查看详细信息",
+            self.p2p_status_label: "显示P2P同步状态，点击查看详细信息",
+        }
+        for widget, text in hints.items():
+            self.hover_help.register(widget, text)
     
     def create_station_name_frame(self):
         """创建台网点名输入区域"""
@@ -877,6 +1044,25 @@ class RollCallApp:
         
         # 绑定接入方式输入事件（用于数字转换）
         self.access_method_var.trace_add("write", self.on_access_method_change)
+
+        # 跳转到已有内容的输入框时默认全选，便于直接输入替换
+        def select_all_on_focus(event):
+            entry = event.widget
+            if entry.get():
+                def select_all():
+                    entry.select_range(0, tk.END)
+                    entry.icursor(tk.END)
+                entry.after_idle(select_all)
+
+        for entry in (
+            self.call_sign_entry,
+            self.qth_entry,
+            self.equipment_entry,
+            self.power_entry,
+            self.antenna_entry,
+            self.access_method_entry,
+        ):
+            entry.bind('<FocusIn>', select_all_on_focus)
         
         # 绑定回车键导航和确认
         self.call_sign_entry.bind('<Return>', lambda event: self.qth_entry.focus())
@@ -1010,9 +1196,9 @@ class RollCallApp:
         button_frame = ttk.Frame(self.main_frame, padding="10")
         button_frame.pack(fill=tk.X, pady=5)
         
-        # 删除选中按钮
-        self.delete_button = ttk.Button(button_frame, text="删除选中", command=self.delete_selected)
-        self.delete_button.pack(side=tk.LEFT, padx=5)
+        # 修改选中按钮
+        self.edit_button = ttk.Button(button_frame, text="修改", command=self.edit_selected)
+        self.edit_button.pack(side=tk.LEFT, padx=5)
         
         # 生成表单按钮
         self.export_button = ttk.Button(button_frame, text="生成表单", command=self.export_records)
@@ -3881,6 +4067,8 @@ class RollCallApp:
     
     def on_tree_select(self, event):
         """当选择表格中的记录时，回填信息到输入框，包括功率和天馈参数信息"""
+        if self.editing_item is not None:
+            return
         selected_item = self.tree.selection()
         if selected_item:
             item = self.tree.item(selected_item[0])
@@ -3920,6 +4108,8 @@ class RollCallApp:
         
         # 检查呼号是否已存在（排除主控行）
         for child in self.tree.get_children():
+            if child == self.editing_item:
+                continue
             item = self.tree.item(child)
             # 跳过主控行
             if item['values'][0] == "主控":
@@ -3969,6 +4159,10 @@ class RollCallApp:
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ''', (call_sign, qth, equipment, power, antenna, access_method_text, main_control, station_network, datetime.now()))
             
+            confirm_time_full = datetime.now()
+            confirm_time_display = confirm_time_full.strftime("%H:%M")
+            confirm_time_full_text = confirm_time_full.strftime("%Y-%m-%d %H:%M:%S")
+
             # 检查主控行是否为空
             master_is_empty = False
             master_item = None
@@ -3980,9 +4174,55 @@ class RollCallApp:
                     if not item['values'][1] or item['values'][1].strip() == "":
                         master_is_empty = True
                     break
-            
+
+            is_editing = self.editing_item is not None
+            is_master_edit = is_editing and self.editing_original_record is None
+
+            if is_master_edit:
+                operator_call_sign = self.operator_call_sign_var.get().strip()
+                if operator_call_sign and call_sign != operator_call_sign:
+                    messagebox.showwarning(
+                        "主控呼号不正确",
+                        f"主控行呼号 ({call_sign}) 与台网信息主控呼号 ({operator_call_sign}) 不同。\n请重新填写正确的呼号。"
+                    )
+                    return
+                self.tree.item(self.editing_item, values=(
+                    "主控", call_sign, qth, equipment, power, antenna,
+                    access_method_text, confirm_time_display
+                ), tags=('master_tag',))
+
+            elif is_editing:
+                original_record = self.editing_original_record
+                updated_record = (
+                    original_record[0],
+                    call_sign,
+                    qth,
+                    equipment,
+                    power,
+                    access_method_text,
+                    antenna,
+                    confirm_time_display,
+                    confirm_time_full_text,
+                    main_control,
+                    station_network
+                )
+                self.records[self.editing_record_index] = updated_record
+                self.tree.item(self.editing_item, values=(
+                    updated_record[0], updated_record[1], updated_record[2],
+                    updated_record[3], updated_record[4], updated_record[6],
+                    updated_record[5], updated_record[7]
+                ), tags=('time_tag',))
+                self.cursor.execute('''
+                    UPDATE roll_call_records
+                    SET rank = ?, call_sign = ?, qth = ?, equipment = ?, power = ?,
+                        antenna = ?, access_method = ?, confirm_time = ?
+                    WHERE call_sign = ? AND confirm_time = ?
+                ''', (updated_record[0], call_sign, qth, equipment, power, antenna,
+                      access_method_text, confirm_time_full_text,
+                      original_record[1], original_record[8]))
+
             # 如果主控行为空，将当前输入填入主控行，不占用名次
-            if master_is_empty and master_item:
+            elif master_is_empty and master_item:
                 # 检查主控行呼号是否与台网信息主控呼号不同
                 operator_call_sign = self.operator_call_sign_var.get().strip()
                 if operator_call_sign and call_sign != operator_call_sign:
@@ -3994,17 +4234,16 @@ class RollCallApp:
                     return
                 
                 # 更新主控行的值
-                self.tree.item(master_item, values=("主控", call_sign, qth, equipment, power, antenna, access_method_text))
+                self.tree.item(master_item, values=(
+                    "主控", call_sign, qth, equipment, power, antenna,
+                    access_method_text, confirm_time_display
+                ))
                 
                 # 不添加到records列表，不占用名次
                 # 不保存到roll_call_records数据库
                 
             else:
                 # 主控行不为空或不存在，正常添加记录
-                # 获取当前时间，只显示时分秒（不显示日期）
-                confirm_time_full = datetime.now()  # 完整时间，用于数据库存储
-                confirm_time_display = confirm_time_full.strftime("%H:%M")  # 仅时间，用于显示（到分钟）
-                
                 # 添加到记录列表，包含功率、天馈参数、主控呼号和台网
                 record = (
                     self.current_rank,
@@ -4015,7 +4254,7 @@ class RollCallApp:
                     access_method_text,  # 存储转换后的文本
                     antenna,  # 天馈参数
                     confirm_time_display,
-                    confirm_time_full.strftime("%Y-%m-%d %H:%M:%S"),  # 完整时间，用于内部处理
+                    confirm_time_full_text,  # 完整时间，用于内部处理
                     main_control,  # 主控呼号
                     station_network  # 台网点名
                 )
@@ -4028,7 +4267,7 @@ class RollCallApp:
                 # 点名记录存在则更新，不存在则插入
                 # 以呼号+确认时间为唯一键
                 self.cursor.execute('SELECT id FROM roll_call_records WHERE call_sign = ? AND confirm_time = ?', 
-                                   (call_sign, confirm_time_full.strftime("%Y-%m-%d %H:%M:%S")))
+                                   (call_sign, confirm_time_full_text))
                 existing = self.cursor.fetchone()
                 if existing:
                     self.cursor.execute('''
@@ -4042,7 +4281,7 @@ class RollCallApp:
                         (rank, call_sign, qth, equipment, power, antenna, access_method, confirm_time)
                         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     ''', (self.current_rank, call_sign, qth, equipment, power, antenna, access_method_text, 
-                          confirm_time_full.strftime("%Y-%m-%d %H:%M:%S")))
+                          confirm_time_full_text))
                 
                 # 更新当前名次
                 self.current_rank += 1
@@ -4080,6 +4319,12 @@ class RollCallApp:
                     print(f"[警告] 写入上传数据库失败: {str(e)}")
             
             self.conn.commit()
+            self.editing_item = None
+            self.editing_record_index = None
+            self.editing_original_record = None
+            # 本地点名后同步下一位名次到中继，网页端“当前名次”随之更新
+            if not master_is_empty and not is_editing:
+                self._sync_mobile_next_rank_async()
             
             # 滚动到主控行附近，确保总是显示主控行和最新记录
             # 先更新界面，然后滚动到主控行
@@ -4247,52 +4492,49 @@ class RollCallApp:
                 print(f"发生未知错误: {str(e)}")
                 messagebox.showerror("错误", f"发生未知错误: {str(e)}")
         
-    def delete_selected(self):
+    def edit_selected(self):
+        """将选中记录退回输入栏修改，表格中仅保留名次"""
+        if self.editing_item is not None:
+            messagebox.showinfo("提示", "请先完成当前记录的修改")
+            return
+
         selected_item = self.tree.selection()
         if not selected_item:
-            messagebox.showinfo("提示", "请先选择要删除的记录")
+            messagebox.showinfo("提示", "请先选择要修改的记录")
             return
-        
-        # 检查是否选中的是主控行
-        item_values = self.tree.item(selected_item[0])['values']
-        if item_values and item_values[0] == "主控":
-            messagebox.showinfo("提示", "不能删除主控行")
+
+        item_id = selected_item[0]
+        values = list(self.tree.item(item_id)['values'])
+        if not values:
             return
-            
-        try:
-            # 获取选中项的索引
-            tree_index = self.tree.index(selected_item[0])
-            
-            # 计算records列表中的对应索引（主控行在tree_index=0，不存储在records中）
-            records_index = tree_index - 1
-            
-            # 确保索引有效
-            if records_index < 0 or records_index >= len(self.records):
-                raise IndexError("无效的记录索引")
-            
-            call_sign = self.records[records_index][1]
-            confirm_time_full = self.records[records_index][8]  # 使用存储的完整时间（索引8）
-            
-            # 从数据和表格中删除
-            del self.records[records_index]
-            self.tree.delete(selected_item)
-            
-            # 从数据库删除
-            self.cursor.execute('''
-            DELETE FROM roll_call_records 
-            WHERE call_sign = ? AND confirm_time = ?
-            ''', (call_sign, confirm_time_full))
-            
-            self.conn.commit()
-            
-            # 更新所有记录的名次
-            self.update_ranks()
-            
-        except sqlite3.Error as e:
-            self.conn.rollback()
-            messagebox.showerror("数据库错误", f"删除记录失败: {str(e)}")
-        except IndexError as e:
-            messagebox.showerror("错误", f"删除记录失败: {str(e)}")
+        while len(values) < 8:
+            values.append("")
+
+        record_index = None
+        original_record = None
+        if values[0] != "主控":
+            for index, record in enumerate(self.records):
+                if str(record[0]) == str(values[0]) and record[1].upper() == str(values[1]).upper():
+                    record_index = index
+                    original_record = record
+                    break
+            if original_record is None:
+                messagebox.showerror("错误", "未找到该记录的数据，无法修改")
+                return
+
+        self.editing_item = item_id
+        self.editing_record_index = record_index
+        self.editing_original_record = original_record
+
+        self.tree.item(item_id, values=(values[0], "", "", "", "", "", "", ""))
+        self.call_sign_var.set(str(values[1]).upper())
+        self.qth_var.set(str(values[2]))
+        self.equipment_var.set(str(values[3]))
+        self.power_var.set(str(values[4]))
+        self.antenna_var.set(str(values[5]))
+        self.access_method_var.set(str(values[6]))
+        self.call_sign_entry.focus_set()
+        self.call_sign_entry.select_range(0, tk.END)
         
     def update_ranks(self):
         # 保存当前主控行的值
@@ -4361,6 +4603,7 @@ class RollCallApp:
         
         self.conn.commit()
         self.current_rank = len(self.records) + self.start_rank
+        self._sync_mobile_next_rank_async()
         
     def set_start_rank(self):
         """设置起始名次"""
@@ -5630,6 +5873,23 @@ class RollCallApp:
         resp.raise_for_status()
         return resp.json()
 
+    def _sync_mobile_next_rank_async(self):
+        """电脑端新增/调整点名后，把下一位名次同步到中继，供网页端显示"""
+        batch_id = getattr(self, "mobile_batch_id", "")
+        next_rank = getattr(self, "current_rank", 0)
+        if not batch_id or not next_rank:
+            return
+
+        def worker():
+            try:
+                self._mobile_api("POST", "/api/mobile/batch/rank",
+                                 payload={"batch_id": batch_id,
+                                          "next_rank": int(next_rank)})
+            except Exception as exc:
+                print(f"同步网页端点名名次失败: {exc}")
+
+        threading.Thread(target=worker, daemon=True).start()
+
     def _mobile_session_conn(self, operator):
         conn = sqlite3.connect(os.path.join(APP_DIR, "%s.db" % operator), timeout=10)
         conn.execute("CREATE TABLE IF NOT EXISTS mobile_session ("
@@ -6070,120 +6330,84 @@ class RollCallApp:
             return m.group(1) if m else "1.0.0"
     
     def manual_check_update(self):
-        """手动检查更新 - 使用增强版更新机制"""
-        if ClientUpdater is None:
-            # 如果client_updater不可用，使用简化版本
-            threading.Thread(target=self._check_update, daemon=True).start()
-        else:
-            # 使用增强版更新机制
-            threading.Thread(target=self._enhanced_check_update, daemon=True).start()
-    
-    def _enhanced_check_update(self):
-        """增强版更新检查 - 使用client_updater的更新机制"""
-        try:
-            # 创建更新器实例
-            updater = ClientUpdater(
-                current_version=CLIENT_VERSION,
-                update_server_urls=[f"{API_BASE_URL}/api/client/check_update"],
-                root_window=self.root
-            )
-            
-            # 设置日志函数
-            def log_message(message):
-                print(f"[更新日志] {message}")
-            updater.set_log_function(log_message)
-            
-            # 检查更新
-            update_info = updater.check_for_updates()
-            
-            if update_info:
-                # 提示用户有新版本
-                if updater.prompt_update(update_info):
-                    # 启动下载线程
-                    threading.Thread(
-                        target=updater.download_and_update,
-                        args=(update_info.get('download_url', ''),),
-                        daemon=True
-                    ).start()
-            else:
-                self.root.after(0, lambda: messagebox.showinfo("检查更新", "当前已是最新版本"))
-                
-        except Exception as e:
-            self.root.after(0, lambda e=e: messagebox.showerror("检查更新失败", str(e)))
-    
-    def _check_update(self):
-        try:
-            version = self.get_client_version()
-            url = f"{API_BASE_URL}/api/client/check_update"
-            resp = requests.get(url, params={"version": version}, timeout=10)
-            if resp.status_code != 200:
-                self.root.after(0, lambda: messagebox.showerror("检查更新失败", f"服务器返回状态码: {resp.status_code}"))
-                return
-            data = resp.json()
-            if data.get("update_available"):
-                info = data.get("update_info", {})
-                latest = data.get("latest_version", "")
-                desc = info.get("description", "")
-                changes = "\n".join([f"- {c}" for c in info.get("changes", [])])
-                package_file = info.get("package_file")
-                
-                def ask_download():
-                    return messagebox.askyesno(
-                        "发现新版本",
-                        f"当前版本: {version}\n最新版本: {latest}\n\n{desc}\n\n更新内容:\n{changes}\n\n是否立即下载并安装？"
-                    )
-                if package_file and self.root.after(0, ask_download) is None:
-                    # after调用无法直接取返回值，改为在主线程询问
-                    pass
-                # 使用单独方法在主线程中询问
-                def prompt_and_act():
-                    if messagebox.askyesno(
-                        "发现新版本",
-                        f"当前版本: {version}\n最新版本: {latest}\n\n{desc}\n\n更新内容:\n{changes}\n\n是否立即下载并安装？"
-                    ):
-                        threading.Thread(target=self._download_and_install_update, args=(package_file,), daemon=True).start()
-                self.root.after(0, prompt_and_act)
-            else:
-                self.root.after(0, lambda: messagebox.showinfo("检查更新", data.get("message", "当前已是最新版本")))
-        except Exception as e:
-            self.root.after(0, lambda e=e: messagebox.showerror("检查更新失败", str(e)))
-    
-    def _download_and_install_update(self, package_file: str):
-        try:
-            if not package_file:
-                self.root.after(0, lambda: messagebox.showerror("更新失败", "未获取到更新包文件名"))
-                return
-            import zipfile
-            from pathlib import Path
-            
-            url = f"{API_BASE_URL}/api/client/download_update/{package_file}"
-            temp_dir = Path("temp_update")
-            temp_dir.mkdir(exist_ok=True)
-            pkg_path = temp_dir / package_file
-            
-            # 下载
-            with requests.get(url, stream=True, timeout=60) as r:
-                if r.status_code != 200:
-                    self.root.after(0, lambda: messagebox.showerror("下载失败", f"状态码: {r.status_code}"))
-                    return
-                with open(pkg_path, "wb") as f:
-                    for chunk in r.iter_content(chunk_size=8192):
-                        if chunk:
-                            f.write(chunk)
-            
-            # 解压覆盖
-            with zipfile.ZipFile(pkg_path, "r") as zf:
-                zf.extractall(".")
-            
-            # 清理
+        """手动检查更新：从当前中继服务器获取最新点名软件版本"""
+        self._check_relay_update(interactive=True)
+
+    def _relay_update_base(self):
+        """更新地址跟随客户端配置的中继地址"""
+        relay_url, _ = self._mobile_p2p_settings()
+        return relay_url.rstrip("/") if relay_url else ""
+
+    @staticmethod
+    def _version_tuple(text):
+        parts = re.findall(r"\d+", str(text or ""))
+        return tuple(int(p) for p in parts) if parts else (0,)
+
+    def _check_relay_update(self, interactive=False):
+        """查询中继根目录中的点名软件 exe 版本，发现新版本时提示更新"""
+        base = self._relay_update_base()
+        if not base:
+            if interactive:
+                messagebox.showinfo("检查更新", "未配置中继地址，无法检查更新。")
+            return
+
+        def worker():
             try:
-                pkg_path.unlink(missing_ok=True)
-            except Exception:
+                resp = requests.get(base + "/api/client/check_update",
+                                    params={"version": CLIENT_VERSION}, timeout=8)
+                resp.raise_for_status()
+                data = resp.json()
+            except Exception as exc:
+                if interactive:
+                    self.root.after(0, lambda e=exc: messagebox.showerror(
+                        "检查更新失败", f"无法连接中继服务器：{e}"))
+                return
+
+            filename = str((data.get("update_info") or {}).get("package_file") or "")
+            latest = str(data.get("latest_version") or "")
+            if not data.get("update_available") or not filename:
+                if interactive:
+                    self.root.after(0, lambda: messagebox.showinfo(
+                        "检查更新", data.get("message") or "当前已是最新版本"))
+                return
+
+            def ask():
+                if messagebox.askyesno(
+                        "发现新版本",
+                        f"中继服务器已发布新版本：v{latest}\n当前版本：v{CLIENT_VERSION}\n\n"
+                        "是否立即下载新版本？"):
+                    threading.Thread(target=self._download_relay_update,
+                                     args=(base, filename), daemon=True).start()
+            self.root.after(0, ask)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _download_relay_update(self, base, filename):
+        """从中继服务器下载新版点名软件 exe 到程序目录"""
+        url = f"{base}/api/client/download_update/{quote(filename)}"
+        target = os.path.join(APP_DIR, filename)
+        temp = target + ".part"
+        try:
+            with requests.get(url, stream=True, timeout=300) as resp:
+                resp.raise_for_status()
+                with open(temp, "wb") as fh:
+                    for chunk in resp.iter_content(chunk_size=256 * 1024):
+                        if chunk:
+                            fh.write(chunk)
+            os.replace(temp, target)
+        except Exception as exc:
+            try:
+                if os.path.exists(temp):
+                    os.remove(temp)
+            except OSError:
                 pass
-            
-            self.root.after(0, lambda: messagebox.showinfo("更新完成", "更新已安装，请重启软件生效。"))
-        except Exception as e:
-            self.root.after(0, lambda e=e: messagebox.showerror("更新失败", str(e)))
+            self.root.after(0, lambda e=exc: messagebox.showerror(
+                "下载失败", f"从中继服务器下载新版本失败：{e}"))
+            return
+
+        self.root.after(0, lambda: messagebox.showinfo(
+            "更新已下载",
+            f"新版本已下载到：\n{target}\n\n请关闭当前程序后运行该文件完成更新。"))
     # ========== 客户端更新相关 结束 ==========
     
     def on_exit(self):
