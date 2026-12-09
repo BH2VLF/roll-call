@@ -83,8 +83,18 @@ Thumbs.db
 *.bak
 *.backup
 
-# 配置文件（如果包含敏感信息）
-# app_config.ini
+# 配置文件与令牌（含明文口令，禁止提交）
+app_config.ini
+RELAY/app_config.ini
+*.token
+relay.token
+
+# 构建与分发产物
+*.exe
+*.apk
+
+# 录屏等本地素材
+录屏/
 
 # 下载文件
 download/
