@@ -21,6 +21,7 @@ import io
 import json
 import os
 import re
+import secrets
 import socket
 import sqlite3
 import sys
@@ -395,8 +396,9 @@ class RelayHandler(BaseHTTPRequestHandler):
             pass
 
     def _authorized(self):
+        # 未拿到令牌时一律拒绝（main() 已保证启动后 RELAY_TOKEN 非空）
         if not RELAY_TOKEN:
-            return True
+            return False
         return self.headers.get("X-Relay-Token", "") == RELAY_TOKEN
 
     # ---------- GET ----------
@@ -1472,7 +1474,7 @@ class RelayHandler(BaseHTTPRequestHandler):
         })
 
     def _api_mobile_delete_tables(self, body=None):
-        """手机端结束点名：校验主控密码后关闭批次，并清理已结束批次 2 分钟前的记录"""
+        """手机端结束点名：必须校验主控密码后才关闭批次，并清理已结束批次 2 分钟前的记录"""
         password = str((body or {}).get("password") or "")
         closed = []
         purged = 0
@@ -1480,11 +1482,15 @@ class RelayHandler(BaseHTTPRequestHandler):
         with DB_LOCK:
             conn = _connect()
             try:
-                # 若当前开放场次设置了主控密码，必须提供正确密码才能结束
+                # 必须存在设置了主控密码的开放场次，且密码匹配，才允许结束点名
                 required = conn.execute(
                     "SELECT master_password FROM signup_sessions WHERE status = 'open' "
                     "AND master_password IS NOT NULL AND master_password != ''").fetchall()
-                if required and password not in {r["master_password"] for r in required}:
+                if not required:
+                    self._json(403, {"status": "error", "success": False,
+                                     "message": "请先在电脑端为本场次设置主控密码后再结束点名"})
+                    return
+                if password not in {r["master_password"] for r in required}:
                     self._json(403, {"status": "error", "success": False,
                                      "message": "主控密码错误，无法结束点名"})
                     return
@@ -2119,6 +2125,16 @@ def _file_token():
         return ""
 
 
+def _save_file_token(token):
+    """把自动生成的令牌写入程序同目录的 relay.token，失败返回 False"""
+    try:
+        with open(os.path.join(_base_dir(), "relay.token"), "w", encoding="utf-8") as fh:
+            fh.write(token)
+        return True
+    except OSError:
+        return False
+
+
 class RelayHTTPServer(ThreadingHTTPServer):
     """忽略客户端提前断开产生的噪声异常，避免刷无用 traceback"""
 
@@ -2150,9 +2166,19 @@ def main():
     args = parser.parse_args()
 
     DB_PATH = args.db
-    RELAY_TOKEN = args.token or _file_token()
     QUIET = args.quiet
     VERBOSE = args.verbose
+    RELAY_TOKEN = args.token or _file_token()
+    if not RELAY_TOKEN:
+        # 既没显式传 --token，也没有 relay.token：自动生成并落盘，避免写接口无鉴权
+        RELAY_TOKEN = secrets.token_urlsafe(16)
+        if _save_file_token(RELAY_TOKEN):
+            log("已自动生成访问令牌并写入 relay.token，"
+                "请在电脑端 app_config.ini 的 [P2P] relay_token 填入相同值")
+        else:
+            log("已自动生成本次运行的访问令牌，但写入 relay.token 失败，"
+                "重启后令牌会变化；请确认程序目录可写后重启，"
+                "并在电脑端 app_config.ini 的 [P2P] relay_token 填入相同值")
 
     init_db()
     cleanup()
