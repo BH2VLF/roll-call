@@ -4185,6 +4185,7 @@ class RollCallApp:
                         "主控呼号不正确",
                         f"主控行呼号 ({call_sign}) 与台网信息主控呼号 ({operator_call_sign}) 不同。\n请重新填写正确的呼号。"
                     )
+                    self.conn.rollback()
                     return
                 self.tree.item(self.editing_item, values=(
                     "主控", call_sign, qth, equipment, power, antenna,
@@ -4231,6 +4232,7 @@ class RollCallApp:
                         f"主控行呼号 ({call_sign}) 与台网信息主控呼号 ({operator_call_sign}) 不同。\n请重新填写正确的呼号。"
                     )
                     # 不填入主控行，让用户重新填写
+                    self.conn.rollback()
                     return
                 
                 # 更新主控行的值
@@ -4435,6 +4437,8 @@ class RollCallApp:
         
         # 请求用户输入密码
         password = tkinter.simpledialog.askstring("密码验证", "请输入管理员密码以清空历史记录:", show="*")
+        if not password:
+            return
         
         # 从数据库中获取管理员密码哈希值
         try:
@@ -6384,6 +6388,11 @@ class RollCallApp:
 
     def _download_relay_update(self, base, filename):
         """从中继服务器下载新版点名软件 exe 到程序目录"""
+        # 只接受纯文件名，避免中继返回的路径把文件写到程序目录之外
+        if not filename or os.path.basename(filename) != filename:
+            self.root.after(0, lambda: messagebox.showerror(
+                "下载失败", "更新包文件名不合法，已取消下载。"))
+            return
         url = f"{base}/api/client/download_update/{quote(filename)}"
         target = os.path.join(APP_DIR, filename)
         temp = target + ".part"
