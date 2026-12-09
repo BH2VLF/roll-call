@@ -20,6 +20,7 @@ import csv
 import io
 import json
 import os
+import re
 import socket
 import sqlite3
 import sys
@@ -28,7 +29,7 @@ import time
 import uuid
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs, unquote
 
 MAX_MAIL_BYTES = 4 * 1024 * 1024     # 单条信箱消息上限
 MAIL_TTL = 7 * 86400                 # 信箱消息保留 7 天
@@ -48,7 +49,7 @@ APP_CONNECT_LOG_INTERVAL = 1800      # 点名软件“主控接入”日志最�
 APP_CONNECT_LOG_TS = {}              # (主控呼号, 来源IP) -> 最近记录时间
 APP_CONNECT_LOG_LOCK = threading.Lock()
 
-RELAY_VERSION = "1.4"                # 中继服务版本号
+RELAY_VERSION = "1.52"               # 中继服务版本号
 
 # 手机点名：页面文件名与允许查询的字段（防止 SQL 注入）
 MOBILE_PAGE = "mobile_roll_call.html"
@@ -345,6 +346,54 @@ class RelayHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    # ---------- 客户端更新（中继根目录存放点名软件 exe） ----------
+    def _api_client_check_update(self, query):
+        current = (query.get("version") or [""])[0].strip()
+        found = _find_client_exe()
+        if not found:
+            self._json(200, {
+                "update_available": False,
+                "latest_version": current,
+                "message": "中继目录暂未放置点名软件安装包",
+            })
+            return
+        version, filename, version_text = found
+        self._json(200, {
+            "update_available": version > _version_tuple(current),
+            "latest_version": version_text,
+            "current_version": current,
+            "update_info": {
+                "package_file": filename,
+                "description": "中继服务器发布的新版本",
+                "changes": [],
+            },
+        })
+
+    def _api_client_download_update(self, path):
+        name = unquote(path.rsplit("/", 1)[-1])
+        if os.path.basename(name) != name or not CLIENT_EXE_RE.match(name):
+            self._json(400, {"error": "非法的文件名"})
+            return
+        full = os.path.join(_base_dir(), name)
+        if not os.path.isfile(full):
+            self._json(404, {"error": "更新文件不存在"})
+            return
+        try:
+            size = os.path.getsize(full)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Disposition", 'attachment; filename="update.exe"')
+            self.send_header("Content-Length", str(size))
+            self.end_headers()
+            with open(full, "rb") as fh:
+                while True:
+                    chunk = fh.read(256 * 1024)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
     def _authorized(self):
         if not RELAY_TOKEN:
             return True
@@ -379,6 +428,15 @@ class RelayHandler(BaseHTTPRequestHandler):
                     "updates": n_upd,
                 }
             self._json(200, health)
+            return
+
+        # ---------- 客户端更新：中继根目录中的点名软件 exe ----------
+        if path == "/api/client/check_update":
+            self._api_client_check_update(query)
+            return
+
+        if path.startswith("/api/client/download_update/"):
+            self._api_client_download_update(path)
             return
 
         # ---------- 手机点名：手机端公开访问 ----------
@@ -664,6 +722,11 @@ class RelayHandler(BaseHTTPRequestHandler):
 
         if path == "/api/mobile/batch/close":
             self._api_mobile_batch_close(body)
+            return
+
+        # 电脑端本地点名后同步下一位名次，保证网页端名次实时更新
+        if path == "/api/mobile/batch/rank":
+            self._api_mobile_batch_rank(body)
             return
 
         if path == "/api/register":
@@ -1322,6 +1385,46 @@ class RelayHandler(BaseHTTPRequestHandler):
                 conn.close()
         self._json(200, {"status": "success", "batch_id": batch_id, "reused": reused})
 
+    def _api_mobile_batch_rank(self, body):
+        """电脑端本地点名后更新进行中批次的下一位名次"""
+        batch_id = str(body.get("batch_id") or "").strip()
+        try:
+            next_rank = int(body.get("next_rank"))
+        except (TypeError, ValueError):
+            self._json(400, {"status": "error", "message": "next_rank 无效"})
+            return
+        if next_rank < 1:
+            next_rank = 1
+        found = False
+        final_rank = next_rank
+        with DB_LOCK:
+            conn = _connect()
+            try:
+                if batch_id:
+                    row = conn.execute(
+                        "SELECT next_rank FROM mobile_batches "
+                        "WHERE batch_id = ? AND status = 'open'", (batch_id,)).fetchone()
+                else:
+                    row = conn.execute(
+                        "SELECT batch_id, next_rank FROM mobile_batches WHERE status = 'open' "
+                        "ORDER BY created_at DESC LIMIT 1").fetchone()
+                    if row:
+                        batch_id = row["batch_id"]
+                if row:
+                    found = True
+                    # 名次只允许前进，避免与手机端提交并发时回退
+                    final_rank = max(int(row["next_rank"] or 0), next_rank)
+                    conn.execute(
+                        "UPDATE mobile_batches SET next_rank = ? WHERE batch_id = ?",
+                        (final_rank, batch_id))
+                    conn.commit()
+            finally:
+                conn.close()
+        if not found:
+            self._json(404, {"status": "error", "message": "没有进行中的点名批次"})
+            return
+        self._json(200, {"status": "success", "batch_id": batch_id, "next_rank": final_rank})
+
     def _api_mobile_batch_close(self, body):
         batch_id = str(body.get("batch_id") or "").strip()
         operator = str(body.get("operator") or "").strip().upper()
@@ -1968,6 +2071,32 @@ def _base_dir():
     if getattr(sys, "frozen", False):
         return os.path.dirname(os.path.abspath(sys.executable))
     return os.path.dirname(os.path.abspath(__file__))
+
+
+CLIENT_EXE_RE = re.compile(r"^点名软件_v(\d+(?:\.\d+)*)\.exe$", re.IGNORECASE)
+
+
+def _version_tuple(text):
+    """把 2.31 这类版本号转成可比较的整数元组"""
+    parts = re.findall(r"\d+", str(text or ""))
+    return tuple(int(p) for p in parts) if parts else (0,)
+
+
+def _find_client_exe():
+    """扫描中继根目录，返回版本最高的 点名软件_vX.XX.exe"""
+    try:
+        names = os.listdir(_base_dir())
+    except OSError:
+        return None
+    best = None
+    for name in names:
+        match = CLIENT_EXE_RE.match(name)
+        if not match:
+            continue
+        version = _version_tuple(match.group(1))
+        if best is None or version > best[0]:
+            best = (version, name, match.group(1))
+    return best
 
 
 def _resource_path(name):
