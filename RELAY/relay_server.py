@@ -50,7 +50,7 @@ APP_CONNECT_LOG_INTERVAL = 1800      # 点名软件“主控接入”日志最�
 APP_CONNECT_LOG_TS = {}              # (主控呼号, 来源IP) -> 最近记录时间
 APP_CONNECT_LOG_LOCK = threading.Lock()
 
-RELAY_VERSION = "1.52"               # 中继服务版本号
+RELAY_VERSION = "1.53"               # 中继服务版本号
 
 # 手机点名：页面文件名与允许查询的字段（防止 SQL 注入）
 MOBILE_PAGE = "mobile_roll_call.html"
