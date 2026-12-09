@@ -69,7 +69,7 @@ exe = EXE(
     a.binaries,
     a.datas,
     [],
-    name='点名软件_v2.3',
+    name='点名软件_v2.35',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
