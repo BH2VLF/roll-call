@@ -87,6 +87,11 @@ API_BASE_URL = load_api_base_url()
 CLIENT_VERSION = "2.35"
 
 
+def is_valid_call_sign(value):
+    """校验呼号格式：3-15 位大写字母、数字或斜杠，避免拼出非法数据库文件名"""
+    return bool(re.fullmatch(r"[A-Z0-9/]{3,15}", (value or "").strip().upper()))
+
+
 class HoverHelp:
     """为当前及后续创建的控件提供统一的鼠标悬浮帮助"""
 
@@ -281,6 +286,8 @@ class RollCallApp:
         self.mobile_last_id = 0
         self.mobile_polling = False
         self.mobile_poll_interval = 15000  # 毫秒
+        self.mobile_poll_pending = False  # 上一次轮询请求未完成时跳过本次，避免线程堆积
+        self.mobile_applied_ids = set()  # 已合并的中继记录 id，用于去重
         # 报名场次（中继）：确认台网后创建，手机端 /signup 可见并可报名
         self.signup_session_id = 0
         self.start_rank = 1  # 自定义起始名次
@@ -515,6 +522,11 @@ class RollCallApp:
         
         if not operator_call_sign:
             messagebox.showwarning("警告", "请输入主控呼号")
+            return
+        
+        if not is_valid_call_sign(operator_call_sign):
+            messagebox.showwarning(
+                "警告", "主控呼号格式不正确，只能包含字母、数字和斜杠（3-15 位）")
             return
 
         # 保存主控密码，供手机端结束点名时校验
@@ -941,10 +953,29 @@ class RollCallApp:
     
     def get_admin_password(self):
         """获取管理员密码（明文，用于API调用）"""
-        # 这里需要从数据库获取明文密码，但数据库中存储的是hash
-        # 为了保持兼容性，暂时返回默认密码
-        # 在实际应用中，应该有一个密码管理界面来设置密码
-        return 'admin123'
+        # 优先读取数据库中 admin 表最近一条记录的明文 password 列
+        try:
+            conn = sqlite3.connect(os.path.join(APP_DIR, 'call_sign_history.db'))
+            try:
+                row = conn.execute(
+                    "SELECT password FROM admin WHERE password IS NOT NULL AND password <> '' "
+                    "ORDER BY id DESC LIMIT 1").fetchone()
+            finally:
+                conn.close()
+            if row and row[0]:
+                return str(row[0]).strip()
+        except sqlite3.Error as e:
+            print(f"从数据库读取管理员密码失败: {e}")
+        # 数据库中没有明文密码时，回退到 app_config.ini 的 [Signup] master_password
+        try:
+            path = os.path.join(APP_DIR, "app_config.ini")
+            cfg = configparser.ConfigParser()
+            if os.path.exists(path):
+                cfg.read(path, encoding="utf-8")
+            return cfg.get("Signup", "master_password", fallback="")
+        except Exception as e:
+            print(f"从配置文件读取管理员密码失败: {e}")
+            return ""
     
     def create_input_frame(self):
         input_frame = ttk.LabelFrame(self.main_frame, text="输入信息", padding="10")
@@ -4185,6 +4216,7 @@ class RollCallApp:
                         "主控呼号不正确",
                         f"主控行呼号 ({call_sign}) 与台网信息主控呼号 ({operator_call_sign}) 不同。\n请重新填写正确的呼号。"
                     )
+                    self.conn.rollback()
                     return
                 self.tree.item(self.editing_item, values=(
                     "主控", call_sign, qth, equipment, power, antenna,
@@ -4231,6 +4263,7 @@ class RollCallApp:
                         f"主控行呼号 ({call_sign}) 与台网信息主控呼号 ({operator_call_sign}) 不同。\n请重新填写正确的呼号。"
                     )
                     # 不填入主控行，让用户重新填写
+                    self.conn.rollback()
                     return
                 
                 # 更新主控行的值
@@ -4295,7 +4328,7 @@ class RollCallApp:
             
             # 同时写入到主控呼号的数据库中
             operator_call_sign = self.operator_call_sign_var.get().strip()
-            if operator_call_sign:
+            if operator_call_sign and is_valid_call_sign(operator_call_sign):
                 try:
                     db_filename = os.path.join(APP_DIR, f"{operator_call_sign}.db")
                     # 检查数据库文件是否存在
@@ -4435,6 +4468,8 @@ class RollCallApp:
         
         # 请求用户输入密码
         password = tkinter.simpledialog.askstring("密码验证", "请输入管理员密码以清空历史记录:", show="*")
+        if not password:
+            return
         
         # 从数据库中获取管理员密码哈希值
         try:
@@ -4703,6 +4738,7 @@ class RollCallApp:
             file_ext = file_ext.lower()
             
             # 根据文件扩展名选择不同的导出方法
+            not_exported = 0  # JPEG导出时未绘制的记录条数（画布高度达到上限）
             if file_ext == '.pdf':
                 self._export_to_pdf(file_path, station_name)
             elif file_ext == '.docx':
@@ -4710,12 +4746,16 @@ class RollCallApp:
             elif file_ext == '.csv':
                 self._export_to_csv(file_path)
             elif file_ext == '.jpg':
-                self._export_to_jpeg(file_path, station_name)
+                not_exported = self._export_to_jpeg(file_path, station_name) or 0
             else:
                 # 默认使用DOCX格式
                 self._export_to_docx(file_path, station_name)
             
-            messagebox.showinfo("成功", f"记录已导出到:\n{file_path}")
+            tip = f"记录已导出到:\n{file_path}"
+            if not_exported:
+                # 达到画布高度上限，必须明确告知用户有记录未导出
+                tip += f"\n\n注意：记录过多，图片高度已达上限，超出部分未导出（{not_exported} 条记录未包含在图片中）。"
+            messagebox.showinfo("成功", tip)
         except Exception as e:
             messagebox.showerror("错误", f"导出失败: {str(e)}")
             
@@ -5001,11 +5041,26 @@ class RollCallApp:
                 writer.writerow([rank, call_sign.upper(), qth, equip, power, antenna, method, time])
                 
     def _export_to_jpeg(self, file_path, station_name):
-        """导出为JPEG格式"""
+        """导出为JPEG格式，返回未能绘制的记录条数（0 表示全部导出）"""
         # 设置图片尺寸和边距
         width = 1200
-        height = 800
         margin = 50
+
+        # 获取主控行信息（提前取得，用于按实际行数计算画布高度）
+        master_info = None
+        for item in self.tree.get_children():
+            values = self.tree.item(item).get('values', [])
+            if values and len(values) > 0 and values[0] == "主控":
+                master_info = values
+                break
+
+        # 按实际记录数动态计算画布高度：表头 + 主控行 + 数据行 + 底部边距
+        # 记录较少时仍沿用原来的 800 像素，保证输出与之前一致
+        table_top = margin + 100
+        row_count = 1 + (1 if master_info else 0) + len(self.records)
+        needed_height = table_top + 30 * row_count + margin
+        max_height = 20000  # 画布高度上限，避免图片尺寸过大
+        height = min(max(800, needed_height), max_height)
         
         # 创建一个白色背景的图片
         image = Image.new('RGB', (width, height), color='white')
@@ -5040,8 +5095,7 @@ class RollCallApp:
         date_width = draw.textlength(date_text, font=font)
         draw.text(((width - date_width) // 2, margin + 40), date_text, fill='black', font=font)
         
-        # 设置表格参数
-        table_top = margin + 100
+        # 设置表格参数（table_top 已在上方按实际行数计算画布高度时得到）
         # 表头
         headers = ["名次", "呼号", "QTH", "设备", "功率(W)", "天馈参数", "接入方式", "确认时刻"]
         # 列宽
@@ -5060,15 +5114,7 @@ class RollCallApp:
         # 绘制数据行
         current_y = table_top + 30
 
-        # 获取主控行信息
-        master_info = None
-        for item in self.tree.get_children():
-            values = self.tree.item(item).get('values', [])
-            if values and len(values) > 0 and values[0] == "主控":
-                master_info = values
-                break
-        
-        # 首先绘制主控行
+        # 首先绘制主控行（master_info 已在上方计算画布高度时取得）
         if master_info:
             current_x = margin
             # 主控行数据：主控, 呼号, QTH, 设备, 功率, 天馈参数, 接入方式, 时间
@@ -5097,8 +5143,13 @@ class RollCallApp:
                 current_x += col_widths[i]
             current_y += 30
 
-        # 绘制其他记录行
-        for record in self.records:
+        # 绘制其他记录行；超出画布上限时停止绘制并统计未导出的条数
+        not_exported = 0
+        for index, record in enumerate(self.records):
+            # 达到画布高度上限，剩余记录无法绘制
+            if current_y + 30 > height - margin:
+                not_exported = len(self.records) - index
+                break
             # record结构: (名次, 呼号, QTH, 设备, 功率, 接入方式, 天馈参数, 显示时间, 完整时间, 主控呼号, 台网)
             rank = record[0] if len(record) > 0 else ""
             call_sign = record[1] if len(record) > 1 else ""
@@ -5148,13 +5199,10 @@ class RollCallApp:
                 current_x += col_widths[i]
             
             current_y += 30
-            
-            # 如果超出图片高度，停止绘制
-            if current_y + 30 > height - margin:
-                break
         
         # 保存图片
         image.save(file_path, 'JPEG')
+        return not_exported
     
     def search_roll_call_records(self):
         """历史点名记录查询功能"""
@@ -5901,23 +5949,43 @@ class RollCallApp:
         operator = (operator or "").strip()
         if not operator:
             return
-        try:
-            data = self._mobile_api("POST", "/api/mobile/batch",
-                                    payload={"operator": operator, "name": station,
-                                             "next_rank": self.current_rank})
-        except Exception as exc:
-            print(f"手机点名批次创建失败: {exc}")
-            return
-        batch_id = data.get("batch_id") or ""
-        if not batch_id:
-            return
-        if self.mobile_batch_id and self.mobile_batch_id != batch_id:
+        # 中继请求放到后台线程，避免中继不可达时界面假死
+        next_rank = self.current_rank
+
+        def worker():
             try:
-                self._mobile_api("POST", "/api/mobile/batch/close",
-                                 payload={"batch_id": self.mobile_batch_id})
+                data = self._mobile_api("POST", "/api/mobile/batch",
+                                        payload={"operator": operator, "name": station,
+                                                 "next_rank": next_rank})
+            except Exception as exc:
+                print(f"手机点名批次创建失败: {exc}")
+                return
+            # 界面状态回到主线程更新
+            try:
+                self.root.after(0, lambda: self._apply_mobile_batch(operator, data))
             except Exception:
                 pass
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _apply_mobile_batch(self, operator, data):
+        """主线程中保存中继返回的批次号，并开始轮询手机记录"""
+        batch_id = (data or {}).get("batch_id") or ""
+        if not batch_id:
+            return
+        old_batch_id = self.mobile_batch_id
+        if old_batch_id and old_batch_id != batch_id:
+            # 关闭上一场批次同样放到后台线程，避免界面卡顿
+            def closer():
+                try:
+                    self._mobile_api("POST", "/api/mobile/batch/close",
+                                     payload={"batch_id": old_batch_id})
+                except Exception:
+                    pass
+            threading.Thread(target=closer, daemon=True).start()
         self.mobile_batch_id = batch_id
+        self.mobile_poll_pending = False  # 新批次重新开始轮询
+        self.mobile_applied_ids = set()  # 新批次的中继记录 id 重新统计
         try:
             conn = self._mobile_session_conn(operator)
             row = conn.execute("SELECT last_id FROM mobile_session WHERE batch_id = ?",
@@ -5941,23 +6009,39 @@ class RollCallApp:
         relay_url, token = self._mobile_p2p_settings()
         if not relay_url:
             return
+        # 界面变量在主线程取值，后台线程不再访问界面控件
+        password = self.master_password_var.get().strip()
+        # 重新确认台网时，先关闭上一场，避免手机端出现多个开放场次
+        old_session_id = self.signup_session_id
+        self.signup_session_id = 0
+
+        def worker():
+            # 中继请求放到后台线程，避免中继不可达时界面假死
+            if old_session_id:
+                self._close_signup_session(old_session_id)
+            try:
+                data = self._mobile_api("POST", "/api/signup/sessions", payload={
+                    "title": station,
+                    "created_by": operator,
+                    "note": network_type or "",
+                    "password": password,
+                    "token": token,
+                })
+            except Exception as exc:
+                print(f"创建报名场次失败: {exc}")
+                return
+            # 界面状态回到主线程更新
+            try:
+                self.root.after(0, lambda: self._apply_signup_session(station, data))
+            except Exception:
+                pass
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _apply_signup_session(self, station, data):
+        """主线程中保存中继返回的报名场次 id"""
         try:
-            # 重新确认台网时，先关闭上一场，避免手机端出现多个开放场次
-            if self.signup_session_id:
-                self._close_signup_session(self.signup_session_id)
-                self.signup_session_id = 0
-            data = self._mobile_api("POST", "/api/signup/sessions", payload={
-                "title": station,
-                "created_by": operator,
-                "note": network_type or "",
-                "password": self.master_password_var.get().strip(),
-                "token": token,
-            })
-        except Exception as exc:
-            print(f"创建报名场次失败: {exc}")
-            return
-        try:
-            self.signup_session_id = int(data.get("session_id") or 0)
+            self.signup_session_id = int((data or {}).get("session_id") or 0)
         except (TypeError, ValueError):
             self.signup_session_id = 0
         print(f"报名场次已创建: {station} (id={self.signup_session_id})")
@@ -5978,21 +6062,53 @@ class RollCallApp:
             self.signup_session_id = 0
 
     def _poll_mobile_records(self):
-        """定时从中继拉取手机提交的点名记录"""
+        """定时从中继拉取手机提交的点名记录（中继请求在后台线程执行）"""
         if not self.mobile_polling:
             return
-        if self.mobile_batch_id:
-            try:
-                data = self._mobile_api("GET", "/api/mobile/records",
-                                        params={"batch_id": self.mobile_batch_id,
-                                                "since": self.mobile_last_id})
-                rows = data.get("records") or []
-                if rows:
-                    self._apply_mobile_records(rows)
-            except Exception as exc:
-                print(f"手机点名拉取失败: {exc}")
+        batch_id = self.mobile_batch_id
+        # 上一次轮询请求还没返回时跳过本次，避免请求堆积、线程堆积
+        if batch_id and not self.mobile_poll_pending:
+            self.mobile_poll_pending = True
+            since = self.mobile_last_id
+
+            def worker():
+                rows = []
+                try:
+                    data = self._mobile_api("GET", "/api/mobile/records",
+                                            params={"batch_id": batch_id,
+                                                    "since": since})
+                    rows = data.get("records") or []
+                except Exception as exc:
+                    print(f"手机点名拉取失败: {exc}")
+                # 合并记录、刷新界面必须回到主线程执行
+                try:
+                    self.root.after(0, lambda: self._finish_mobile_poll(rows))
+                except Exception:
+                    pass
+
+            threading.Thread(target=worker, daemon=True).start()
         if self.mobile_polling:
             self.root.after(self.mobile_poll_interval, self._poll_mobile_records)
+
+    def _finish_mobile_poll(self, rows):
+        """主线程中合并手机记录，并清除“轮询进行中”标记"""
+        try:
+            if self.mobile_polling and rows:
+                self._apply_mobile_records(rows)
+        finally:
+            self.mobile_poll_pending = False
+
+    def _mobile_record_exists(self, call_sign, confirm_time):
+        """判断手机记录是否已入库（呼号 + 确认时间组合判重）"""
+        try:
+            self.cursor.execute(
+                'SELECT 1 FROM roll_call_records '
+                'WHERE call_sign = ? AND confirm_time = ? LIMIT 1',
+                (call_sign, confirm_time))
+            return self.cursor.fetchone() is not None
+        except sqlite3.Error as exc:
+            print(f"手机记录判重失败: {exc}")
+            return False
 
     def _apply_mobile_records(self, rows):
         """把手机记录并入当前点名表（界面、内存列表、数据库）"""
@@ -6008,6 +6124,14 @@ class RollCallApp:
             created = int(r.get("created_at") or time.time())
             full_time = datetime.fromtimestamp(created).strftime("%Y-%m-%d %H:%M:%S")
             display_time = datetime.fromtimestamp(created).strftime("%H:%M")
+            # 去重：中继记录 id 已合并过，或库中已有同一呼号、同一确认时刻的记录
+            relay_id = int(r.get("id") or 0)
+            if relay_id and relay_id in self.mobile_applied_ids:
+                continue
+            if self._mobile_record_exists(call_sign, full_time):
+                if relay_id:
+                    self.mobile_applied_ids.add(relay_id)
+                continue
             try:
                 rank = int(r.get("ranking"))
             except (TypeError, ValueError):
@@ -6030,6 +6154,8 @@ class RollCallApp:
             ''', (rank, call_sign, qth, equipment, power, antenna, access_method, full_time))
             self.current_rank = max(self.current_rank, rank + 1)
             applied += 1
+            if relay_id:
+                self.mobile_applied_ids.add(relay_id)
         self.conn.commit()
         if last_id != self.mobile_last_id:
             self.mobile_last_id = last_id
@@ -6055,6 +6181,7 @@ class RollCallApp:
             return
         if batch_id != self.mobile_batch_id:
             self.mobile_batch_id = batch_id
+            self.mobile_applied_ids = set()  # 换批次后重新统计已合并的记录 id
             try:
                 conn = self._mobile_session_conn(operator)
                 row = conn.execute("SELECT last_id FROM mobile_session WHERE batch_id = ?",
@@ -6384,6 +6511,11 @@ class RollCallApp:
 
     def _download_relay_update(self, base, filename):
         """从中继服务器下载新版点名软件 exe 到程序目录"""
+        # 只接受纯文件名，避免中继返回的路径把文件写到程序目录之外
+        if not filename or os.path.basename(filename) != filename:
+            self.root.after(0, lambda: messagebox.showerror(
+                "下载失败", "更新包文件名不合法，已取消下载。"))
+            return
         url = f"{base}/api/client/download_update/{quote(filename)}"
         target = os.path.join(APP_DIR, filename)
         temp = target + ".part"
