@@ -1540,6 +1540,8 @@ class RelayHandler(BaseHTTPRequestHandler):
                     if not call_sign:
                         continue
                     ts = int(row.get("updated_at") or 0) or now_ms
+                    # 时间戳不允许超过当前时间过多，避免被未来时间戳永久压制后续更新
+                    ts = min(ts, now_ms + 300000)
                     dev = str(row.get("device_id") or device_id)
                     if not _accept_lww(conn, call_sign, ts, dev):
                         continue
@@ -1564,6 +1566,8 @@ class RelayHandler(BaseHTTPRequestHandler):
                     if not call_sign:
                         continue
                     ts = ts or now_ms
+                    # 删除记录同样限制时间戳上限，避免永久压制后续更新
+                    ts = min(ts, now_ms + 300000)
                     if not _accept_lww(conn, call_sign, ts, device_id):
                         continue
                     conn.execute(

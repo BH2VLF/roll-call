@@ -87,6 +87,11 @@ API_BASE_URL = load_api_base_url()
 CLIENT_VERSION = "2.35"
 
 
+def is_valid_call_sign(value):
+    """校验呼号格式：3-15 位大写字母、数字或斜杠，避免拼出非法数据库文件名"""
+    return bool(re.fullmatch(r"[A-Z0-9/]{3,15}", (value or "").strip().upper()))
+
+
 class HoverHelp:
     """为当前及后续创建的控件提供统一的鼠标悬浮帮助"""
 
@@ -517,6 +522,11 @@ class RollCallApp:
         
         if not operator_call_sign:
             messagebox.showwarning("警告", "请输入主控呼号")
+            return
+        
+        if not is_valid_call_sign(operator_call_sign):
+            messagebox.showwarning(
+                "警告", "主控呼号格式不正确，只能包含字母、数字和斜杠（3-15 位）")
             return
 
         # 保存主控密码，供手机端结束点名时校验
@@ -4318,7 +4328,7 @@ class RollCallApp:
             
             # 同时写入到主控呼号的数据库中
             operator_call_sign = self.operator_call_sign_var.get().strip()
-            if operator_call_sign:
+            if operator_call_sign and is_valid_call_sign(operator_call_sign):
                 try:
                     db_filename = os.path.join(APP_DIR, f"{operator_call_sign}.db")
                     # 检查数据库文件是否存在
